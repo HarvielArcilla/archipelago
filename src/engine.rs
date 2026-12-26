@@ -53,6 +53,9 @@ pub(crate) struct Engine {
     /// One entry per link with a lifetime, due no later than its deadline.
     /// Renewals leave it alone. Lean: sweep_is_exact.
     timers: Timers,
+    /// Links whose timers have rung before the clock got there, spares apart from
+    /// tree edges. See [`overdue`](Self::overdue).
+    rung: [Vec<Timer>; 2],
     clock: u64,
     hub_limit: Option<u32>,
     around: Vec<Around>,
@@ -74,7 +77,6 @@ pub(crate) struct Image {
     /// For every number up to the highest ever, whether in use or not.
     pub counts: Vec<Counts>,
     pub hubs: Vec<u32>,
-    /// Sorted by ends.
     pub links: Vec<([u32; 2], u64)>,
     /// The lowest vertex and the identifier of every island, in order.
     pub names: Vec<(u32, IslandId)>,
@@ -89,6 +91,7 @@ impl Engine {
             free: Vec::new(),
             index: Index::new(),
             timers: Timers::new(0),
+            rung: Default::default(),
             clock: 0,
             hub_limit,
             around: Vec::new(),
@@ -100,6 +103,10 @@ impl Engine {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    pub fn graph_mut(&mut self) -> &mut Graph {
+        &mut self.graph
     }
 
     pub fn clock(&self) -> u64 {
@@ -276,7 +283,7 @@ impl Engine {
         };
         self.index.insert(ends, l, deadline);
         if deadline != FOREVER {
-            self.timers.set(Timer { due: deadline, link: l, generation: link.generation });
+            self.arm(Timer { due: deadline, link: l, generation: link.generation });
         }
         if l as usize == self.links.len() {
             self.links.push(link);
@@ -372,22 +379,85 @@ impl Engine {
             return;
         }
         self.clock = now;
+        while !self.ring(now, usize::MAX) {}
+        let rung = std::mem::take(&mut self.rung);
         let mut dead = Vec::new();
-        let (links, index) = (&self.links, &self.index);
-        self.timers.advance(now, |timer| {
+        for timer in rung.into_iter().flatten() {
+            if self.is_due(timer, now) {
+                dead.push(timer.link);
+            }
+        }
+        for &l in &dead {
+            self.index.remove(self.links[l as usize].ends);
+        }
+        self.drop_links(&dead, out);
+    }
+
+    /// Sets a timer, or if the wheel is ahead of its time, keeps it at hand.
+    fn arm(&mut self, timer: Timer) {
+        if timer.due > self.timers.now() {
+            self.timers.set(timer);
+        } else {
+            self.rung[1].push(timer);
+        }
+    }
+
+    /// Turns the wheel to `now`, setting aside up to `limit` timers that ring.
+    /// Returns whether it got there.
+    fn ring(&mut self, now: u64, limit: usize) -> bool {
+        let (links, index, graph) = (&self.links, &self.index, &self.graph);
+        let rung = &mut self.rung;
+        self.timers.advance(now, limit, |timer| {
             let link = &links[timer.link as usize];
             if !link.alive || link.generation != timer.generation {
                 return None;
             }
             let deadline = index.deadline(link.ends).expect("a live link is in the index");
             if deadline <= now {
-                dead.push(timer.link);
+                rung[graph.is_tree(timer.link) as usize].push(timer);
             }
             Some(deadline).filter(|&d| d > now && d != FOREVER)
-        });
-        for &l in &dead {
-            self.index.remove(self.links[l as usize].ends);
+        })
+    }
+
+    /// Whether the link of a timer that has rung is still there and due. If it
+    /// was renewed, sets its timer again.
+    fn is_due(&mut self, timer: Timer, now: u64) -> bool {
+        let link = &self.links[timer.link as usize];
+        if !link.alive || link.generation != timer.generation {
+            return false;
         }
+        let due = self.index.deadline(link.ends).expect("a live link is in the index");
+        if due > now && due != FOREVER {
+            self.arm(Timer { due, ..timer });
+        }
+        due <= now
+    }
+
+    /// Up to `limit` links that are due by `now`, while the clock stays behind.
+    /// Links that hold no island together come first, so that none is used for
+    /// mending. `None` once there are no more. Lean: spares_go_first,
+    /// slices_agree, slices_stay_between.
+    pub fn overdue(&mut self, now: u64, limit: usize) -> Option<Vec<[u32; 2]>> {
+        if now < self.timers.now() {
+            return None; // Only after changing leaders. The clock will do it all.
+        }
+        let all_rung = self.ring(now, 8 * limit);
+        let mut found = Vec::new();
+        for kind in 0..2 {
+            while found.len() < limit && (kind == 0 || all_rung) {
+                let Some(timer) = self.rung[kind].pop() else { break };
+                if self.is_due(timer, now) {
+                    found.push(self.links[timer.link as usize].ends);
+                }
+            }
+        }
+        (!all_rung || !found.is_empty()).then_some(found)
+    }
+
+    /// Drops these links, whatever their deadlines.
+    pub fn drop_all(&mut self, gone: impl Iterator<Item = [u32; 2]>, out: &mut Vec<Change>) {
+        let dead: Vec<u32> = gone.filter_map(|ends| self.index.remove(ends)).collect();
         self.drop_links(&dead, out);
     }
 
@@ -415,21 +485,14 @@ impl Engine {
         self.tidy(v);
     }
 
-    pub fn image(&self) -> Image {
-        let n = self.around.len() as u32;
-        let (names, next_name) = self.graph.save_names();
+    /// Every link and its deadline, in no particular order.
+    pub fn all_links(&self) -> impl Iterator<Item = ([u32; 2], u64)> + '_ {
         let live = self.links.iter().filter(|l| l.alive);
-        let mut links: Vec<_> =
-            live.map(|l| (l.ends, self.index.deadline(l.ends).unwrap())).collect();
-        links.sort_unstable();
-        Image {
-            clock: self.clock,
-            counts: (0..n).map(|v| self.graph.counts(v)).collect(),
-            hubs: (0..n).filter(|&v| self.is_hub(v)).collect(),
-            links,
-            names,
-            next_name,
-        }
+        live.map(|l| (l.ends, self.index.deadline(l.ends).expect("a live link is in the index")))
+    }
+
+    pub fn hubs(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..).zip(&self.hubs).filter(|h| *h.1).map(|h| h.0)
     }
 
     /// Rebuilds an engine at once, much faster than link by link.

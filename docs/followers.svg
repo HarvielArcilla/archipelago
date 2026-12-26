@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 330" role="img" aria-label="A leader sends its log to followers, which are exact copies">
+<title>A leader sends its log to followers, which are exact copies</title>
+<style>
+svg { --bg: #ffffff; --ink: #191919; --soft: #666666; --line: #c9c9c9; --box: #f5f5f5;
+  --blue: #257de0; --orange: #f47230; --aqua: #00b894; }
+@media (prefers-color-scheme: dark) { svg { --bg: #191919; --ink: #efefef; --soft: #9c9c9c;
+  --line: #4a4a4a; --box: #242424; --blue: #338ced; --orange: #e76624; --aqua: #00a888; } }
+text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans", sans-serif; fill: var(--ink); }
+.b { font-weight: 600; } .s { fill: var(--soft); font-size: 14px; } .m { text-anchor: middle; } .e { text-anchor: end; }
+</style>
+<rect width="640" height="330" rx="10" fill="var(--bg)"/>
+<rect x="20" y="100" width="150" height="86" rx="8" fill="var(--box)" stroke="var(--line)" stroke-width="1.5"/>
+<text x="95.0" y="126" class="b m">Your services</text>
+<text x="95.0" y="148" class="s m">link, renew, ask</text>
+<rect x="250" y="86" width="160" height="114" rx="8" fill="var(--box)" stroke="var(--blue)" stroke-width="1.5"/>
+<text x="330.0" y="112" class="b m">Leader</text>
+<text x="330.0" y="134" class="s m">islands in memory</text>
+<text x="330.0" y="153" class="s m">log on disk</text>
+<text x="330.0" y="172" class="s m">takes all changes</text>
+<rect x="470" y="24" width="150" height="94" rx="8" fill="var(--box)" stroke="var(--line)" stroke-width="1.5"/>
+<text x="545.0" y="50" class="b m">Follower</text>
+<text x="545.0" y="72" class="s m">same islands,</text>
+<text x="545.0" y="91" class="s m">same ids</text>
+<rect x="470" y="170" width="150" height="94" rx="8" fill="var(--box)" stroke="var(--line)" stroke-width="1.5"/>
+<text x="545.0" y="196" class="b m">Follower</text>
+<text x="545.0" y="218" class="s m">can take over</text>
+<text x="545.0" y="237" class="s m">if the leader dies</text>
+<line x1="170" y1="143" x2="237.0" y2="143.0" stroke="var(--blue)" stroke-width="3" stroke-linecap="round"/>
+<polygon points="248.0,143.0 237.0,148.5 237.0,137.5" fill="var(--blue)"/>
+<line x1="410" y1="122" x2="458.7989275746227" y2="90.0282888304196" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<polygon points="468.0,84.0 461.8,94.6 455.8,85.4" fill="var(--soft)"/>
+<line x1="410" y1="164" x2="458.9446593549316" y2="197.75493748615975" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<polygon points="468.0,204.0 455.8,202.3 462.1,193.2" fill="var(--soft)"/>
+<text x="330" y="232" class="s m">the log, byte for byte</text>
+<text x="20" y="292" class="s">Followers answer questions too. With --confirm 1, a change counts only</text>
+<text x="20" y="312" class="s">once a follower has saved it.</text>
+
+</svg>

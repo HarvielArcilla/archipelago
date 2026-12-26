@@ -1,7 +1,7 @@
 //! The systems under test, each behind the same small interface.
 use crate::labels::Labels;
 use crate::world::{World, FOREVER};
-use archipelago::{Archipelago, Options};
+use archipelago::{Archipelago, Handle, Options};
 use postgres::{Client, NoTls, Statement};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -26,13 +26,24 @@ pub struct InProcess {
     now: u64,
     name: String,
     keys: Vec<String>,
+    /// Where each thing was last found, if this uses handles.
+    handles: Option<Vec<Option<Handle>>>,
 }
 
 impl InProcess {
+    pub fn with_handles() -> Self {
+        let new = Self::new("Archipelago, by handle", 512);
+        InProcess { handles: Some(Vec::new()), ..new }
+    }
+    fn learn(&mut self, v: u32) {
+        if let Some(handles) = &mut self.handles {
+            handles[v as usize] = self.db.handle(&self.keys[v as usize]);
+        }
+    }
     pub fn new(name: &str, glance: usize) -> Self {
         let options = Options { counters: vec!["marked".into()], hub_limit: None, glance };
         let db = Archipelago::in_memory(options).unwrap();
-        InProcess { db, now: 0, name: name.into(), keys: Vec::new() }
+        InProcess { db, now: 0, name: name.into(), keys: Vec::new(), handles: None }
     }
 }
 
@@ -42,16 +53,28 @@ impl Store for InProcess {
     }
     fn load(&mut self, w: &World) {
         self.keys = (0..w.things).map(|v| format!("thing:{v}")).collect();
-        self.keys.iter().for_each(|k| self.db.add(k, "marked", 0).unwrap());
+        if let Some(handles) = &mut self.handles {
+            handles.resize(w.things, None);
+        }
         w.marked.iter().for_each(|&m| self.db.add(&self.keys[m as usize], "marked", 1).unwrap());
         self.clock(w.start_clock);
         w.start.iter().for_each(|&(a, b, until)| self.link(a, b, until));
     }
     fn link(&mut self, a: u32, b: u32, until: u64) {
-        let (a, b) = (&self.keys[a as usize], &self.keys[b as usize]);
         let life = Duration::from_millis(until - self.now);
+        if let Some(handles) = &self.handles {
+            if let (Some(a), Some(b)) = (handles[a as usize], handles[b as usize]) {
+                if self.db.renew_by(a, b, life).unwrap() {
+                    return;
+                }
+            }
+        }
+        let (u, v) = (a, b);
+        let (a, b) = (&self.keys[a as usize], &self.keys[b as usize]);
         let r = if until == FOREVER { self.db.link(a, b) } else { self.db.link_for(a, b, life) };
         r.unwrap();
+        self.learn(u);
+        self.learn(v);
     }
     fn unlink(&mut self, a: u32, b: u32) {
         self.db.unlink(&self.keys[a as usize], &self.keys[b as usize]);
@@ -62,7 +85,11 @@ impl Store for InProcess {
     }
     fn check(&mut self, v: u32) -> (i64, i64) {
         // It does not remember things without links and counts.
-        let island = self.db.island(&self.keys[v as usize]);
+        let handle = self.handles.as_ref().and_then(|h| h[v as usize]);
+        let island = match handle.and_then(|h| self.db.island_of(h)) {
+            None => self.db.island(&self.keys[v as usize]),
+            found => found,
+        };
         island.map_or((1, 0), |i| (i.size as i64, i.total("marked").unwrap()))
     }
 }
@@ -131,7 +158,7 @@ impl Reply {
             other => panic!("expected a number, got {other:?}"),
         }
     }
-    fn array(&self) -> &[Reply] {
+    pub fn array(&self) -> &[Reply] {
         match self {
             Reply::Array(a) => a,
             other => panic!("expected a list, got {other:?}"),

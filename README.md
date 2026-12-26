@@ -7,6 +7,8 @@ how long. Links that nobody renews expire. Archipelago keeps the resulting
 groups, called islands, up to date after every change, with a running size and
 totals for each, so any service can ask about a whole group in one call.
 
+![Links that run out break an island only when no other link holds it together](docs/idea.svg)
+
 ```console
 $ archipelago --dir data --counters flagged,spend --hub-limit 500
 $ redis-cli -p 7400
@@ -22,21 +24,33 @@ library with no dependencies: `Archipelago::open("data", options)`.
 
 ## How it compares
 
-Average time to ask about one group, with everything on one 2-core machine:
+![Archipelago wins on groups, paths and mass expiry, and loses on memory, links of links and loading](docs/compare.svg)
 
-| Simulation | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, query |
+**Where it is strong:** groups that are large and keep changing.
+
+| | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, query |
 |---|---|---|---|---|---|
-| Fraud rings: groups up to 725 | **0.04 ms** | 0.08 ms | 0.94 ms | 14 ms | 1.0 ms |
-| Device fleet: one main group of 50,000 | **0.04 ms** | 0.07 ms | 289 ms | 29 ms | 414 ms |
-| Storm outage: groups of 10,000 | **0.04 ms** | 0.10 ms | 39 ms | 33 ms | 54 ms |
+| Ask about a group in the fraud simulation, up to 725 things | **0.04 ms** | 0.07 ms | 1.0 ms | 15 ms | 1.1 ms |
+| Ask about one main group of 50,000 devices | **0.04 ms** | 0.08 ms | 303 ms | 31 ms | 375 ms |
+| Ask about a group of 10,000 homes | **0.04 ms** | 0.10 ms | 41 ms | 36 ms | 62 ms |
+| A quarter of a 40,000-device mesh goes dark: first right answer after | **34 ms** | 19 s | 159 ms | 110 s | 222 ms |
+| The one link between two halves of 100,000 things fails or returns | **0.07 ms** | 4.4 s | | | |
 
-Keeping groups right while links break is the harder part:
+**Where it is weak:** anything that is not about groups. This is a social network
+of 50,000 people and 500,000 friendships, one call at a time:
 
-| Event | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, query |
-|---|---|---|---|---|---|
-| A quarter of a 40,000-device mesh goes dark: time to the first right answer | **20 ms** | 18.6 s | 160 ms | 103 s | 325 ms |
-| Each answer after that | **0.01 ms** | 0.07 ms | 149 ms | 30 ms | 234 ms |
-| The one link between two halves of 100,000 things fails or returns | **0.08 ms** | 4.5 s | | | |
+| | Archipelago | Redis | FalkorDB | PostgreSQL |
+|---|---|---|---|---|
+| Friends of friends | 1.2 ms | 0.40 ms | 0.74 ms | **0.34 ms** |
+| Memory | 70 MB | **16 MB** | 163 MB | 59 MB, on disk |
+| Loading all links | 1.4 s | 3.5 s | 11 s | **0.8 s** |
+| List 20 friends | 0.05 ms | 0.05 ms | 0.22 ms | 0.06 ms |
+| Are these two friends? | **0.04 ms** | 0.04 ms | 0.23 ms | 0.06 ms |
+| New friendship, safely on disk | **0.17 ms** | 0.25 ms | not saved | 0.19 ms |
+| Steps between two people | **0.14 ms** | no command | 0.86 ms | no command |
+
+It also cannot store profiles, posts or anything but links and counters, everything
+has to fit in memory, and links have no direction.
 
 The data is synthetic. These databases are not built for this question, and there
 are fairer and harder rivals: read [Simulations](#simulations) before you quote
@@ -92,8 +106,8 @@ Poor fit:
 | `COMPACT`, `INFO`, `PING` | |
 
 - A renewal never shortens a link's life.
-- Links that expire together count as one change: each island that breaks is
-  reported once per part it falls into.
+- Links that expire together are dropped in slices. `CHANGES` has every split along
+  the way. A link that is due can still be renewed until its slice comes.
 - A thing with no links and no counts is forgotten, without an entry in
   `CHANGES`. If it comes back, it gets a new island id.
 - A thing with more links than `--hub-limit` is a hub. Its links are remembered
@@ -107,6 +121,8 @@ Poor fit:
 
 A follower is a live copy of another server. It answers questions, and it can
 take over.
+
+![A leader sends its log to followers, which are exact copies](docs/followers.svg)
 
 ```console
 $ archipelago --dir a --listen 10.0.0.1:7400 --counters flagged --confirm 1
@@ -141,6 +157,49 @@ back with `--follow 10.0.0.2:7400`. Use addresses that the servers can reach.
 - **Nothing fails over by itself.** Something you run has to decide that the
   leader is gone. Run one failover at a time.
 
+## Shards
+
+One server takes hundreds of thousands of calls per second. Beyond that, divide the
+links between shards. Each shard keeps its own links and their deadlines, and tells
+a coordinator only which links hold its islands together.
+
+![Shards keep renewals to themselves and tell the coordinator only what holds islands together](docs/shards.svg)
+
+```console
+$ archipelago --dir c  --listen 10.0.1.0:7400 --shards 2 --counters flagged
+$ archipelago --dir s0 --listen 10.0.1.1:7400 --coordinator 10.0.1.0:7400 --shard 0
+$ archipelago --dir s1 --listen 10.0.1.2:7400 --coordinator 10.0.1.0:7400 --shard 1
+```
+
+Send `LINK`, `UNLINK`, `PTTL` and `LINKS` to a shard, and everything about islands
+and counters to the coordinator. Your client chooses the shard. Several shards may
+hold the same link, which stays until the last of them lets go.
+
+**Keep neighbors on the same shard.** Then a shard can mend most breaks by itself.
+This is the processor time each server needed for the 1.9 million calls of the
+device fleet. All ran on one machine, so what follows for several is an estimate:
+
+| | One server | Coordinator | Busiest shard | At best |
+|---|---|---|---|---|
+| No shards | 2.09 s | | | 1x |
+| 4 shards by place | | 0.57 s | 0.82 s | 2.5x |
+| 8 shards by place | | 0.61 s | 0.61 s | 3.4x |
+| 8 shards at random | | 1.44 s | 0.94 s | 1.5x |
+
+The coordinator is the limit in the end. Shards help most when nearly all calls are
+renewals, and little when islands keep breaking.
+
+- A shard answers a renewal by itself. It answers a change of its islands once the
+  coordinator has it too, or closes the connection after 5 seconds.
+- When a shard or the coordinator comes back, they compare notes. New links are
+  added before old ones go, so islands do not flicker.
+- While a shard is down, the coordinator keeps what it last heard.
+- Shards and the coordinator can have followers. After a failover of the
+  coordinator, tell each shard with `COORDINATOR address:port`.
+- `--hub-limit` works neither with shards nor in them, since no shard sees all
+  links of a thing.
+- `PATH` on the coordinator finds a chain of links, but not always the shortest.
+
 ## How it works
 
 With `n` things, adding and removing links costs O(log^2 n) amortized, and asking
@@ -162,10 +221,13 @@ process.
 
 On top of these:
 
+![Links that expire together are removed in four steps](docs/expiry.svg)
+
 - **Mass expiry.** When a site goes dark, spare links go first, all at once, so no
   island is mended with a link that is about to go. Trees that lose many links are
   taken apart by reading their walk once. Then the smallest piece looks for a way
-  out, again and again; the last and largest never has to.
+  out, again and again; the last and largest never has to. The server does this in
+  slices of about a millisecond, so that others get their turn.
 - **Renewals share.** Renewing raises one number, so renewals run in parallel
   with each other and with questions.
 - **Bulk loading.** Opening a database builds the trees directly instead of
@@ -207,7 +269,11 @@ standard ones, why each shortcut gives the right answer:
 | A follower that catches up ends where its leader is, and so does a snapshot made from the files | `catch_up` |
 | Comparing branches and lengths is enough to continue a log | `agree`, `continue_is_safe` |
 | A confirmed change survives a failover | `someone_has_it`, `confirmed_survives` |
-| Shards could send only their spanning forests | `merge_forests` (not built) |
+| Mass expiry may go in slices | `slices_agree`, `slices_stay_between` |
+| A shard need only send its spanning forest | `merge_forests`, `mending_stays_local` |
+| A shard that comes back disturbs no island | `swap_is_invisible` |
+| A link stays while any shard has it | `kept_while_claimed` |
+| A handle never finds the wrong thing | `handle_is_current` |
 
 The proofs cover these ideas, not the Rust code, and not the overall running
 time. `cargo test` checks the code against a model that recomputes every answer,
@@ -226,9 +292,9 @@ Average time to ask about one island, in milliseconds:
 
 | World | Archipelago | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Fraud rings: 400,000 things, islands up to 725 | 0.04 | 0.94 | 14 | 1.0 |
-| Device fleet: 50,000 devices, one main island | 0.04 | 289 | 29 | 414 |
-| Storm outage: 200,000 homes, islands of 10,000 | 0.04 | 39 | 33 | 54 |
+| Fraud rings: 400,000 things, islands up to 725 | 0.04 | 1.0 | 15 | 1.1 |
+| Device fleet: 50,000 devices, one main island | 0.04 | 303 | 31 | 375 |
+| Storm outage: 200,000 homes, islands of 10,000 | 0.04 | 41 | 36 | 62 |
 
 Read these with care:
 
@@ -237,7 +303,7 @@ Read these with care:
   query, and FalkorDB the faster of two queries.
 - For Archipelago most of that time is the network round trip.
 - Half of all checks in the fraud world concern islands of 9 or fewer. There the
-  medians are closer: 0.03 ms against 0.11 for Redis and 0.18 for PostgreSQL.
+  medians are closer: 0.03 ms against 0.12 for Redis and 0.19 for PostgreSQL.
 - Slower systems were stopped after 20 seconds, so they finished fewer calls.
 - Neo4j was not tested.
 
@@ -249,31 +315,32 @@ Inside PostgreSQL, calls per second, with one client:
 
 | World | Archipelago | PostgreSQL with labels |
 |---|---|---|
-| Fraud rings | 27,160 | 10,363 |
-| Device fleet | 27,196 | 11,302 |
-| Storm outage | 27,407 | 5,189 |
+| Fraud rings | 25,079 | 10,883 |
+| Device fleet | 28,521 | 11,045 |
+| Storm outage | 26,893 | 4,897 |
 
-Questions take 0.07 to 0.10 ms there. Writes suffer when large groups break: 2.1
-ms on average and 85 ms at worst in the outage, against 0.04 and 2.1 ms. Our
+Questions take 0.07 to 0.10 ms there. Writes suffer when large groups break: 2.2
+ms on average and 83 ms at worst in the outage, against 0.04 and 0.8 ms. Our
 version of the labels is written in PL/pgSQL, and a better one may exist.
 
 Inside one program, calls per second:
 
-| World | Archipelago | Labels, by name | Labels, by number |
-|---|---|---|---|
-| Fraud rings | 1,343,100 | 1,134,764 | 2,914,809 |
-| Device fleet | 1,934,146 | 1,519,571 | 3,426,511 |
-| Storm outage | 850,379 | 257,111 | 324,142 |
+| World | Archipelago | by handle | Labels, by name | Labels, by number |
+|---|---|---|---|---|
+| Fraud rings | 1,441,762 | 2,149,967 | 1,205,661 | 2,793,812 |
+| Device fleet | 1,915,410 | 3,862,887 | 1,567,699 | 3,073,866 |
+| Storm outage | 1,033,602 | 1,953,862 | 323,447 | 460,119 |
 
 "By name" looks each thing up by its text key, as Archipelago does. "By number"
-skips that, and is over twice as fast when large groups rarely break. If your
-things are already numbered and your groups stay small, use labels.
+skips that. A handle does the same for Archipelago: `db.handle(key)` once, then
+`island_of` and `renew_by`. Labels by number still win where groups are small and
+rarely break, as in the fraud world.
 
 | One link joins two halves; remove it and add it back | Archipelago | Labels |
 |---|---|---|
-| 1,024 things | 3.3 us | 110 us |
-| 65,536 things | 5.1 us | 12,514 us |
-| 1,048,576 things | 5.2 us | 431,521 us |
+| 1,024 things | 3.1 us | 102 us |
+| 65,536 things | 4.2 us | 10,381 us |
+| 1,048,576 things | 5.2 us | 497,694 us |
 
 This is Archipelago's best case: no detours, and the same link each time.
 
@@ -291,8 +358,19 @@ In process, on a mesh of 202,500 devices, version 0.6 against 0.5:
 | Links here and there, 28% of all | 441 to 464 ms | 216 to 236 ms |
 | Everything | 1,770 to 2,399 ms | 388 to 449 ms |
 
-With 8 clients sending 16 calls at a time, one server handled 795,104 (fraud),
-834,316 (fleet) and 555,693 (outage) calls per second. The clients shared its
+Over the network, with 807,302 links of which 202,499 expire at once, over 10 runs:
+
+| | 0.6 | 0.7 |
+|---|---|---|
+| Slowest answer to another client meanwhile | 64 and 91 ms (2 runs) | 4 to 13 ms in 7 runs, 52 to 88 ms in 3 |
+| Slowest 1% of answers | 0.2 ms | 1.1 to 1.6 ms |
+| Until all links are gone | 0.2 s | 0.3 to 0.5 s |
+
+The long ones seem to come from single links whose removal needs a long search. A slice
+cannot divide that.
+
+With 8 clients sending 16 calls at a time, one server handled 861,945 (fraud),
+834,577 (fleet) and 625,192 (outage) calls per second. The clients shared its
 two cores.
 
 Followers, with all servers and clients on the same 2 cores and no real network
@@ -300,15 +378,15 @@ between them:
 
 | One client adding new links, every change on disk | Median | Slowest 1% |
 |---|---|---|
-| No follower | 0.15 ms | 1.1 ms |
-| 1 follower | 0.20 ms | 1.0 ms |
-| 1 follower, `--confirm 1` | 0.23 ms | 1.5 ms |
+| No follower | 0.14 ms | 1.4 ms |
+| 1 follower | 0.22 ms | 1.9 ms |
+| 1 follower, `--confirm 1` | 0.28 ms | 2.0 ms |
 
-A change shows on the follower 0.24 ms after it was sent. Between two machines,
+A change shows on the follower 0.27 ms after it was sent. Between two machines,
 add their round trip. After a burst of 40,000 to 200,000 calls, followers were
 level within 10 ms. A new follower of a million things is ready in a second. The
-effect of followers on calls per second was mostly within the noise, from 17% less
-to 19% more, although they share the two cores.
+effect of followers on calls per second was mostly within the noise, from 22% less
+to 13% more, although they share the two cores.
 
 Running for a long time, with one client writing throughout:
 
@@ -329,14 +407,14 @@ the in-program labels: Redis and PostgreSQL manage most of their own memory.
 
 ## Limits
 
-- Every server holds everything in memory, and one leader takes all changes.
-  Followers add safety and capacity for questions, not for changes.
+- Everything is held in memory, and one leader takes all changes of its links.
+  Followers add safety and capacity for questions; shards add it for renewals.
 - A follower cannot be followed.
 - A question can see a change that is not confirmed yet, and may still be lost.
-- Writes run one at a time. A mass expiry is one write: about 0.5 to 1 us per
-  link, so 0.1 to 0.2 s for 200,000 links, in which nothing else runs.
+- Writes run one at a time. A rare one takes up to a tenth of a second in a mesh of
+  200,000 devices.
 - A compaction builds a second copy in memory: a million things took 230 MB
-  normally and 600 MB meanwhile. It also keeps a core busy for a second or two.
+  normally and 550 MB meanwhile. It also keeps a core busy for a second or two.
 - No password or encryption, also between servers. It listens on 127.0.0.1
   unless told otherwise.
 - The tables that number things keep the size of the largest number there have

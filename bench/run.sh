@@ -79,5 +79,15 @@ stop_archipelago
 start_archipelago dark --manual-clock
 ARCHIPELAGO=127.0.0.1:7401 "$bench" dark
 stop_archipelago
+SERVER=$server DIR=$tmp "$bench" shards
+# The social network has no counters, and one server that saves every change.
+"$server" --dir "$tmp/social" --listen 127.0.0.1:7421 --sync everysec 2>>"$tmp/log" &
+pids+=($!)
+export ARCHIPELAGO_PID=$!
+"$server" --dir "$tmp/durable" --listen 127.0.0.1:7422 2>>"$tmp/log" &
+pids+=($!)
+sleep 1
+ARCHIPELAGO=127.0.0.1:7421 DURABLE=127.0.0.1:7422 "$bench" social
+stop_archipelago
 start_archipelago main --manual-clock
 ARCHIPELAGO=127.0.0.1:7401 "$bench" main-link

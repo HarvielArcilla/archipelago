@@ -3,8 +3,9 @@
 //! There is no authentication or encryption. Listen only where every client is
 //! trusted.
 
-use crate::log::empty_log;
+use crate::log::{empty_log, MAX_DROP};
 pub use crate::replica::failover;
+use crate::shard::{self, Claims, Outbox};
 use crate::{replica, Archipelago, Change, Error};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -38,12 +39,21 @@ pub struct Config {
     /// Compacts the log in the background once it is larger than this many bytes
     /// and than the last snapshot. `None` leaves it to `COMPACT`.
     pub compact_after: Option<u64>,
+    /// The address of the server that joins the islands of all shards, if this
+    /// one is a shard.
+    pub coordinator: Option<String>,
+    /// Which shard this is, counted from zero.
+    pub shard: u32,
+    /// How many shards send their islands here. Zero if this is no coordinator.
+    pub shards: u32,
 }
 
 /// How many recent changes `CHANGES` can return.
 const HISTORY: usize = 100_000;
 /// Links expire at most this late.
 const TICK: Duration = Duration::from_millis(10);
+/// About how long expiring links may keep others waiting at a time.
+const SLICE: Duration = Duration::from_millis(1);
 const MAX_ARGS: usize = 64;
 const MAX_ARG: usize = 1 << 16;
 /// Commands from one client that run before others get a turn.
@@ -79,6 +89,10 @@ pub(crate) struct State {
     pub leader: Option<String>,
     /// How far the leader's log goes. `None` while there is no connection.
     pub news: Option<u64>,
+    /// Whom a shard reports to.
+    pub coordinator: Option<String>,
+    /// Which shards hold which links, in a coordinator.
+    pub claims: Claims,
     /// What the database's clock showed at some instant.
     time: (Duration, Instant),
 }
@@ -121,6 +135,11 @@ pub(crate) struct Shared {
     progress: Mutex<Progress>,
     /// Signals any change of `progress` or `turn`.
     pub moved: Condvar,
+    /// What a shard still has to tell the coordinator. Take it after the state.
+    outbox: Mutex<Outbox>,
+    /// Signals that something was put in, and that something arrived.
+    pub queued: Condvar,
+    pub delivered: Condvar,
     pub config: Config,
 }
 
@@ -140,6 +159,36 @@ impl Shared {
 
     pub fn progress(&self) -> MutexGuard<'_, Progress> {
         self.progress.lock().expect("a thread panicked")
+    }
+
+    pub fn outbox(&self) -> MutexGuard<'_, Outbox> {
+        self.outbox.lock().expect("a thread panicked")
+    }
+
+    /// In a shard, passes on how the forest has changed. Returns what
+    /// [`has_arrived`](Self::has_arrived) should wait for.
+    pub fn publish(&self, state: &mut State) -> u64 {
+        if state.coordinator.is_none() {
+            return 0;
+        }
+        let news = state.db.take_news();
+        if news.is_empty() || state.leader.is_some() {
+            return 0;
+        }
+        let number = self.outbox().add(news);
+        self.queued.notify_one();
+        number
+    }
+
+    /// Waits until the coordinator has saved everything up to `number`. False if
+    /// that takes too long.
+    fn has_arrived(&self, number: u64) -> bool {
+        if number == 0 {
+            return true;
+        }
+        let missing = |o: &mut Outbox| o.arrived < number;
+        let end = self.delivered.wait_timeout_while(self.outbox(), CONFIRM_WITHIN, missing);
+        !end.expect("a thread panicked").1.timed_out()
     }
 
     pub fn turn(&self) -> u64 {
@@ -177,6 +226,37 @@ impl Shared {
             // that are lost, so stop; what is on disk is whole.
             eprintln!("cannot save changes, stopping: {e}");
             std::process::exit(1);
+        }
+    }
+
+    /// Moves the clock on and drops links that are due, a slice at a time so that
+    /// others get their turn. `slice` is how many links to drop at once, and
+    /// adapts to how long that takes.
+    fn tick(&self, slice: &mut usize) {
+        loop {
+            let mut guard = self.write();
+            let state = &mut *guard;
+            // A follower's time comes from its leader.
+            if state.leader.is_some() {
+                return;
+            }
+            let begin = Instant::now();
+            let (shown, at) = state.time;
+            let (changes, more) = state.db.expire_some(shown + at.elapsed(), *slice);
+            state.history.record(changes);
+            self.publish(state);
+            let took = begin.elapsed();
+            if !more {
+                return;
+            }
+            if took > SLICE {
+                *slice = (*slice / 2).max(16);
+            } else if took < SLICE / 2 {
+                *slice = (*slice * 2).min(MAX_DROP);
+            }
+            // The lock is not fair, so step aside for a moment.
+            drop(guard);
+            std::thread::sleep(took / 2);
         }
     }
 
@@ -234,7 +314,7 @@ impl Shared {
 
     /// Waits until enough followers have everything up to `position`. False if
     /// that takes too long or this server no longer leads.
-    fn is_confirmed(&self, position: u64, turn: u64) -> bool {
+    pub fn is_confirmed(&self, position: u64, turn: u64) -> bool {
         let n = self.config.confirm;
         if n > 0 {
             let missing = |p: &mut Progress| p.confirmations(position) < n && self.turn() == turn;
@@ -261,6 +341,7 @@ impl Shared {
     fn turn_to(&self, state: &mut State, leader: Option<String>) {
         state.leader = leader;
         state.news = None;
+        state.claims = Claims::default();
         state.time = (state.db.now(), Instant::now());
         self.turn.fetch_add(1, SeqCst);
         // What followers saved belongs to the past. Taking the lock also makes
@@ -271,11 +352,17 @@ impl Shared {
 }
 
 /// Serves `db` until the listener fails.
-pub fn serve(listener: TcpListener, db: Archipelago, config: Config) -> io::Result<()> {
+pub fn serve(listener: TcpListener, mut db: Archipelago, config: Config) -> io::Result<()> {
+    if config.coordinator.is_some() {
+        shard::check_shard(&db).map_err(|e| io::Error::other(e.to_string()))?;
+        db.watch_forest();
+    }
     let state = State {
         history: History::after(&db),
         leader: config.follow.clone(),
         news: None,
+        coordinator: config.coordinator.clone(),
+        claims: Claims::default(),
         time: (db.now(), Instant::now()),
         db,
     };
@@ -289,8 +376,15 @@ pub fn serve(listener: TcpListener, db: Archipelago, config: Config) -> io::Resu
         turn: AtomicU64::new(0),
         progress: Mutex::new(Progress { written: at, ..Progress::default() }),
         moved: Condvar::new(),
+        outbox: Mutex::default(),
+        queued: Condvar::new(),
+        delivered: Condvar::new(),
         config,
     });
+    if shared.config.coordinator.is_some() {
+        let shared = shared.clone();
+        std::thread::spawn(move || shard::report_forever(&shared));
+    }
     if shared.read().db.log().is_some() {
         let shared = shared.clone();
         let other = shared.clone();
@@ -300,16 +394,11 @@ pub fn serve(listener: TcpListener, db: Archipelago, config: Config) -> io::Resu
     let ticker = shared.clone();
     std::thread::spawn(move || {
         let mut last_sync = Instant::now();
+        let mut slice = 256;
         loop {
             std::thread::sleep(TICK);
             if !ticker.config.manual_clock {
-                let state = &mut *ticker.write();
-                // A follower's time comes from its leader.
-                if state.leader.is_none() {
-                    let (shown, at) = state.time;
-                    let changes = state.db.advance(shown + at.elapsed());
-                    state.history.record(changes);
-                }
+                ticker.tick(&mut slice);
             }
             let sync = last_sync.elapsed() >= Duration::from_secs(1);
             if sync {
@@ -366,6 +455,8 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         let mut hold = Hold::Nothing;
         // The turn in which this batch first changed something.
         let mut changed = None;
+        // What the coordinator of a shard has to know before the client does.
+        let mut news = 0;
         let mut outcome = Ok(());
         for _ in 0..BATCH {
             let used = match parse(&input[start..end], &mut args) {
@@ -404,6 +495,17 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             if matches!(hold, Hold::Nothing) {
                 hold = Hold::Read(shared.read());
             }
+            if shared.config.shards > 0 || shared.config.coordinator.is_some() {
+                let refused = match &hold {
+                    Hold::Read(state) => shard::refusal(shared, state, name),
+                    Hold::Write(state) => shard::refusal(shared, state, name),
+                    Hold::Nothing => None,
+                };
+                if let Some(why) = refused {
+                    out.extend(format!("-{why}\r\n").bytes());
+                    continue;
+                }
+            }
             if let Hold::Read(state) = &hold {
                 if name == "LINK" && shared.refusal(state).is_none() && renew(&state.db, rest) {
                     changed.get_or_insert(shared.turn());
@@ -422,6 +524,10 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 if name == "REPLICATE" {
                     stream.write_all(&out)?;
                     return replica::ship(stream, shared, rest);
+                }
+                if name == "SHARD" {
+                    stream.write_all(&out)?;
+                    return shard::coordinate(stream, shared, rest);
                 }
                 if name == "COMPACT" && rest.is_empty() {
                     match shared.compact() {
@@ -446,6 +552,7 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             } else {
                 changed.get_or_insert(shared.turn());
                 write(state, name, rest, &mut out);
+                news = shared.publish(state).max(news);
             }
         }
         let position = match (&hold, changed) {
@@ -459,7 +566,7 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             if always || shared.config.confirm > 0 {
                 shared.save(position, always);
             }
-            if !shared.is_confirmed(position, turn) {
+            if !shared.is_confirmed(position, turn) || !shared.has_arrived(news) {
                 // The changes may or may not last. As after a crash, no answer
                 // is the only honest one.
                 return Err(io::Error::other("not confirmed"));
@@ -544,7 +651,7 @@ fn is_write(name: &str) -> bool {
 
 /// Commands about the server rather than the data.
 fn is_control(name: &str) -> bool {
-    matches!(name, "COMPACT" | "PROMOTE" | "FOLLOW" | "REPLICATE")
+    matches!(name, "COMPACT" | "PROMOTE" | "FOLLOW" | "REPLICATE" | "SHARD" | "COORDINATOR")
 }
 
 fn int(out: &mut Vec<u8>, n: impl TryInto<i128>) {
@@ -723,6 +830,14 @@ fn info(shared: &Shared, state: &State) -> String {
         put("position", &place.at);
         put("log_bytes", &db.log().map_or(0, |log| log.end() - log.base()));
     }
+    if let Some(coordinator) = &state.coordinator {
+        put("coordinator", coordinator);
+        shared.outbox().report(|name, n| put(name, &n));
+    }
+    if shared.config.shards > 0 {
+        put("shards", &shared.config.shards);
+        put("shards_complete", &state.claims.complete());
+    }
     if let Some(leader) = &state.leader {
         put("leader", leader);
         put("connected", &(state.news.is_some() as u8));
@@ -762,6 +877,14 @@ fn control(shared: &Shared, state: &mut State, name: &str, args: &[&str], out: &
             shared.turn_to(state, Some(leader.to_string()));
             out.extend(b"+OK\r\n");
         }
+        ("COORDINATOR", [address]) if address.contains(':') => {
+            if state.coordinator.is_none() {
+                return error(out, "this server is not a shard");
+            }
+            state.coordinator = Some(address.to_string());
+            out.extend(b"+OK\r\n");
+        }
+        ("COORDINATOR", _) => error(out, "use COORDINATOR address:port"),
         ("FOLLOW", _) => error(out, "use FOLLOW address:port"),
         _ => error(out, format!("wrong arguments for {name}")),
     }

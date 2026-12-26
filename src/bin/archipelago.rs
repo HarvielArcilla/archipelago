@@ -14,6 +14,9 @@ Usage: archipelago [options]
   --sync WHEN        always (default) or everysec
   --follow ADDR      be a live copy of the server at ADDR; needs --dir
   --confirm N        a change succeeds once N followers have it too; needs --dir
+  --shards N         join the islands of N shards (at most 64)
+  --coordinator ADDR be a shard: take links, and report to the server at ADDR
+  --shard I          which shard this is, from 0
   --compact-mb N     compact the log once it passes N MB and the size of the last
                      snapshot (default: 64; 0: only on COMPACT)
   --manual-clock     time moves only with ADVANCE, for simulations
@@ -33,6 +36,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         follow: None,
         confirm: 0,
         compact_after: Some(64 << 20),
+        coordinator: None,
+        shard: 0,
+        shards: 0,
     };
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|a| a == "failover").is_some() {
@@ -60,6 +66,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mb: u64 = value()?.parse()?;
                 config.compact_after = (mb > 0).then_some(mb.saturating_mul(1 << 20));
             }
+            "--shards" => config.shards = value()?.parse()?,
+            "--coordinator" => config.coordinator = Some(value()?),
+            "--shard" => config.shard = value()?.parse()?,
             "--manual-clock" => config.manual_clock = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -73,6 +82,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if config.follow.is_some() && (!options.counters.is_empty() || options.hub_limit.is_some()) {
         return Err("a follower takes its counters and hub limit from its leader".into());
+    }
+    if config.shards > 64 || (config.shards > 0 && config.coordinator.is_some()) {
+        return Err("a coordinator has at most 64 shards, and cannot be one itself".into());
     }
     let db = match &dir {
         Some(dir) if config.follow.is_some() => Archipelago::open_follower(dir)?,

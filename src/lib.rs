@@ -35,6 +35,7 @@ mod lineage;
 mod log;
 mod replica;
 pub mod server;
+mod shard;
 mod timers;
 mod tour;
 
@@ -123,6 +124,15 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// Stands for a thing while the database is open, and finds it faster than its
+/// key. Once the thing has been forgotten, its handle finds nothing, even if a
+/// thing with the same key comes back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Handle {
+    id: u32,
+    freed: u32,
+}
+
 /// What is known about an island without listing it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Island<'a> {
@@ -155,6 +165,12 @@ pub struct Archipelago {
     lineage: Vec<Branch>,
     /// How many merges and splits there have been.
     changes: u64,
+    /// The time, if the clock is behind because links that are due are still
+    /// being dropped. See [`expire_some`](Self::expire_some).
+    ahead: u64,
+    /// Links that came to hold islands together or no longer do. Kept only in a
+    /// shard.
+    news: Vec<shard::Item>,
     log: Option<Log>,
     discarded: u64,
 }
@@ -179,6 +195,8 @@ impl Archipelago {
             hub_limit: options.hub_limit,
             lineage: Vec::new(),
             changes: 0,
+            ahead: 0,
+            news: Vec::new(),
             log: None,
             discarded: 0,
         })
@@ -205,7 +223,7 @@ impl Archipelago {
 
     fn open_as_is(dir: impl AsRef<Path>, options: Option<Options>) -> Result<Self, Error> {
         let mut db = Self::in_memory(options.clone().unwrap_or_default())?;
-        let (log, found) = Log::open(dir.as_ref(), &db.encode())?;
+        let (log, found) = Log::open(dir.as_ref(), |out| db.encode(out, 0))?;
         if let Some(found) = found {
             let snapshot = found.snapshot;
             let stored = (snapshot.hub_limit, &snapshot.counters);
@@ -231,6 +249,8 @@ impl Archipelago {
             hub_limit: s.hub_limit,
             lineage: s.past.lineage,
             changes: s.past.changes,
+            ahead: 0,
+            news: Vec::new(),
             log: None,
             discarded: 0,
         }
@@ -257,6 +277,49 @@ impl Archipelago {
     /// How far this copy has come. `None` if it is only in memory.
     pub(crate) fn place(&self) -> Option<Place> {
         Some(Place::of(&self.lineage, self.log.as_ref()?.end()))
+    }
+
+    /// From now on, collects changes of the spanning forest.
+    pub(crate) fn watch_forest(&mut self) {
+        self.engine.graph_mut().news = Some(Vec::new());
+    }
+
+    pub(crate) fn take_news(&mut self) -> Vec<shard::Item> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// The links that hold the islands together.
+    pub(crate) fn forest(&self) -> Vec<(String, String)> {
+        let name = |v| self.keys.name(v).to_owned();
+        self.engine.graph().forest().map(|[u, v]| (name(u), name(v))).collect()
+    }
+
+    /// The numbers of two linked things, in order.
+    pub(crate) fn ends(&self, a: &str, b: &str) -> Option<[u32; 2]> {
+        let (u, v) = self.pair(a, b)?;
+        self.engine.deadline(u, v).map(|_| [u.min(v), u.max(v)])
+    }
+
+    pub(crate) fn all_ends(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.engine.all_links().map(|l| l.0)
+    }
+
+    /// Drops links given by the numbers of their ends, as one change.
+    pub(crate) fn drop_all(&mut self, links: &[[u32; 2]]) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for part in links.chunks(log::MAX_DROP) {
+            let ends: Vec<u8> = part.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            changes.extend(self.run(&[Op::Drop(&ends)]));
+        }
+        changes
+    }
+
+    pub(crate) fn hub_limit(&self) -> Option<u32> {
+        self.hub_limit
+    }
+
+    pub(crate) fn has_counters(&self) -> bool {
+        !self.counters.is_empty()
     }
 
     /// How often a server has started to lead, up to here.
@@ -303,7 +366,11 @@ impl Archipelago {
         if let Some(log) = &mut log {
             log.install(position, keep)?;
         }
+        let watched = self.engine.graph().news.is_some();
         *self = Archipelago { log, ..copy };
+        if watched {
+            self.watch_forest();
+        }
         Ok(())
     }
 
@@ -320,6 +387,18 @@ impl Archipelago {
             Op::Add(v, counter, delta) => self.engine.add(v, counter as usize, delta),
             Op::Advance(now) => self.engine.advance(now, out),
             Op::Lead(branch) => self.lineage.push(branch),
+            Op::Drop(ends) => {
+                let end = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("four bytes"));
+                let pairs = ends.as_chunks::<8>().0.iter().map(|b| [end(&b[..4]), end(&b[4..])]);
+                self.engine.drop_all(pairs, out);
+            }
+        }
+        // While the keys are still there.
+        if let Some(news) = &mut self.engine.graph_mut().news {
+            for (added, [u, v]) in std::mem::take(news) {
+                let name = |v| self.keys.name(v).to_owned();
+                self.news.push((added, name(u), name(v)));
+            }
         }
         while let Some(v) = self.engine.take_forgotten() {
             self.keys.remove(v);
@@ -383,7 +462,7 @@ impl Archipelago {
     fn deadline(&self, lifetime: Duration) -> Result<u64, Error> {
         match u64::try_from(lifetime.as_millis()).unwrap_or(FOREVER) {
             0 => Err(Error::ZeroLifetime),
-            ms => Ok(self.engine.clock().saturating_add(ms)),
+            ms => Ok(self.time().saturating_add(ms)),
         }
     }
 
@@ -425,9 +504,25 @@ impl Archipelago {
         self.run(&[Op::Advance(now)])
     }
 
+    /// Moves time forward to `now` like [`advance`](Self::advance), but drops at
+    /// most `limit` links. Returns whether there is more to do. Until then, the
+    /// links that are left can still be renewed.
+    pub(crate) fn expire_some(&mut self, now: Duration, limit: usize) -> (Vec<Change>, bool) {
+        let ms = u64::try_from(now.as_millis()).unwrap_or(FOREVER - 1).min(FOREVER - 1);
+        self.ahead = ms.max(self.ahead);
+        let Some(due) = self.engine.overdue(ms, limit.min(log::MAX_DROP)) else {
+            return (self.advance(now), false);
+        };
+        (self.drop_all(&due), true)
+    }
+
+    fn time(&self) -> u64 {
+        self.engine.clock().max(self.ahead)
+    }
+
     /// The current time, counted from the database's creation.
     pub fn now(&self) -> Duration {
-        Duration::from_millis(self.engine.clock())
+        Duration::from_millis(self.time())
     }
 
     fn counter(&self, name: &str) -> Result<usize, Error> {
@@ -507,7 +602,7 @@ impl Archipelago {
     fn left(&self, deadline: u64) -> Duration {
         match deadline {
             FOREVER => Duration::MAX,
-            _ => Duration::from_millis(deadline - self.engine.clock()),
+            _ => Duration::from_millis(deadline.saturating_sub(self.time())),
         }
     }
 
@@ -530,14 +625,44 @@ impl Archipelago {
 
     /// The island of `key`, with its size and totals. O(log n) however large.
     pub fn island(&self, key: &str) -> Option<Island<'_>> {
+        Some(self.island_at(self.keys.get(key)?))
+    }
+
+    fn island_at(&self, v: u32) -> Island<'_> {
         let graph = self.engine.graph();
-        let root = graph.root(self.keys.get(key)?);
-        Some(Island {
+        let root = graph.root(v);
+        Island {
             id: graph.name(root),
             size: graph.size(root),
             names: &self.counters,
             totals: graph.totals(root),
-        })
+        }
+    }
+
+    /// A handle for `key`, if it is known. See [`Handle`].
+    pub fn handle(&self, key: &str) -> Option<Handle> {
+        let id = self.keys.get(key)?;
+        Some(Handle { id, freed: self.keys.times_freed(id) })
+    }
+
+    /// The number behind a handle that is still good. Lean: handle_is_current.
+    fn number_of(&self, h: Handle) -> Option<u32> {
+        let good = (h.id as usize) < self.keys.capacity()
+            && self.keys.times_freed(h.id) == h.freed
+            && self.keys.holds(h.id);
+        good.then_some(h.id)
+    }
+
+    /// Like [`island`](Self::island), without looking up a key.
+    pub fn island_of(&self, thing: Handle) -> Option<Island<'_>> {
+        Some(self.island_at(self.number_of(thing)?))
+    }
+
+    /// Like [`renew`](Self::renew), without looking up keys.
+    pub fn renew_by(&self, a: Handle, b: Handle, lifetime: Duration) -> Result<bool, Error> {
+        let deadline = self.deadline(lifetime)?;
+        let ends = self.number_of(a).zip(self.number_of(b));
+        Ok(ends.is_some_and(|(u, v)| self.renew_until([u, v], deadline)))
     }
 
     /// Everything on the island of `key`, in no particular order. Empty if
@@ -586,23 +711,20 @@ impl Archipelago {
         self.log.as_ref().map(Log::take)
     }
 
-    /// The payload of a snapshot.
-    fn encode(&self) -> Vec<u8> {
-        self.encode_at(self.position())
-    }
-
-    fn encode_at(&self, position: u64) -> Vec<u8> {
-        let changes = self.changes;
-        let past = Past { position, lineage: self.lineage.clone(), changes };
-        log::encode(self.hub_limit, &self.counters, &self.keys, &self.engine.image(), &past)
+    /// Writes the payload of a snapshot taken at `position`.
+    fn encode(&self, out: &mut log::Sink, position: u64) -> std::io::Result<()> {
+        let past = Past { position, lineage: self.lineage.clone(), changes: self.changes };
+        log::encode(out, self.hub_limit, &self.counters, &self.keys, &self.engine, &past)
     }
 
     /// Replaces the log with a snapshot, which makes the next open faster. All
     /// changes are durable when it returns.
     pub fn compact(&mut self) -> Result<(), Error> {
-        if self.log.is_some() {
-            let snapshot = self.encode();
-            self.log.as_mut().map_or(Ok(()), |log| log.compact(&snapshot))?;
+        if let Some(mut log) = self.log.take() {
+            let end = log.end();
+            let done = log.compact(|out| self.encode(out, end));
+            self.log = Some(log);
+            done?;
         }
         Ok(())
     }
@@ -619,7 +741,7 @@ impl Archipelago {
         for log in job.logs() {
             db.replay(&log?);
         }
-        Ok(job.write(&db.encode_at(job.end))?)
+        Ok(job.write(|out| db.encode(out, job.end))?)
     }
 
     /// Switches to the snapshot from a job. See [`Log::finish`].
@@ -673,12 +795,18 @@ mod tests {
     }
 
     /// Everything a snapshot holds, apart from which server leads.
-    fn all(db: &Archipelago) -> Vec<u8> {
-        let past = Past { position: 0, lineage: Vec::new(), changes: db.changes };
-        log::encode(db.hub_limit, &db.counters, &db.keys, &db.engine.image(), &past)
+    fn all(db: &Archipelago) -> String {
+        let ids = (0..db.keys.capacity() as u32).filter(|&v| db.keys.holds(v));
+        let things: Vec<_> =
+            ids.map(|v| (v, db.keys.name(v), db.engine.graph().counts(v))).collect();
+        let mut links: Vec<_> = db.engine.all_links().collect();
+        links.sort_unstable();
+        let names: Vec<_> = db.engine.graph().names().collect();
+        let rest = (db.now(), db.changes, db.engine.graph().next_name());
+        format!("{things:?} {links:?} {names:?} {rest:?}")
     }
 
-    fn opened(dir: &Path) -> Vec<u8> {
+    fn opened(dir: &Path) -> String {
         all(&Archipelago::open(dir, Options::default()).unwrap())
     }
 
@@ -749,6 +877,104 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir(tag));
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Dropping links a slice at a time, with other calls in between, ends the
+    /// same as doing it at once, and a copy of the log agrees at every step.
+    #[test]
+    fn slices_end_the_same() {
+        let mut sizes = 0;
+        for seed in 1..60u64 {
+            let mut x = seed;
+            let mut random = move |n: u64| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+                (x >> 33) % n
+            };
+            let home = dir(&format!("slices-{seed}"));
+            let mut db = Archipelago::open(&home, Options::default()).unwrap();
+            let mut once = Archipelago::in_memory(Options::default()).unwrap();
+            let ms = Duration::from_millis;
+            let mut now = 0;
+            for _ in 0..8 {
+                for _ in 0..300 {
+                    let (a, step, life) = (random(200), 1 + random(9), 1 + random(6) * 20);
+                    let (a, b) = (format!("k{a}"), format!("k{}", (a + step) % 200));
+                    let left = db.link_for(&a, &b, ms(life)).unwrap();
+                    assert_eq!(left.len(), once.link_for(&a, &b, ms(life)).unwrap().len());
+                }
+                now += 20 + random(30);
+                // Renewed while the slices run, so it must survive.
+                let (mut slices, saved) = (0, (format!("k{}", random(200)), "keeper".to_owned()));
+                once.link_for(&saved.0, &saved.1, ms(1)).unwrap();
+                db.link_for(&saved.0, &saved.1, ms(1)).unwrap();
+                while db.expire_some(ms(now), 1 + random(40) as usize).1 {
+                    slices += 1;
+                    if db.linked(&saved.0, &saved.1) {
+                        db.link_for(&saved.0, &saved.1, ms(500)).unwrap();
+                    }
+                    db.check();
+                }
+                sizes += slices;
+                if db.linked(&saved.0, &saved.1) {
+                    let life = ms(now) + ms(500) - once.now();
+                    once.link_for(&saved.0, &saved.1, life).unwrap();
+                }
+                once.advance(ms(now));
+                assert_eq!((db.now(), db.len()), (once.now(), once.len()));
+                assert_eq!(db.island_count(), once.island_count());
+                let links = |db: &Archipelago| {
+                    let mut all: Vec<_> = db
+                        .all_ends()
+                        .map(|e| {
+                            let mut names = e.map(|v| db.keys.name(v).to_owned());
+                            names.sort();
+                            (names.clone(), db.time_left(&names[0], &names[1]))
+                        })
+                        .collect();
+                    all.sort();
+                    all
+                };
+                assert_eq!(links(&db), links(&once));
+                for v in 0..200 {
+                    let size = |db: &Archipelago| db.island(&format!("k{v}")).map(|i| i.size);
+                    assert_eq!(size(&db), size(&once));
+                }
+                db.sync().unwrap();
+                assert_eq!(opened(&copy(&home, &format!("slices-{seed}-copy"))), all(&db));
+            }
+            // Every link that was renewed in between still has its timer.
+            while db.expire_some(ms(now + 10_000), 50).1 {}
+            assert_eq!((db.len(), db.link_count()), (0, 0));
+            std::fs::remove_dir_all(home).unwrap();
+            std::fs::remove_dir_all(dir(&format!("slices-{seed}-copy"))).unwrap_or(());
+        }
+        assert!(sizes > 1000);
+    }
+
+    /// A leader that is still dropping links can be told to follow another, whose
+    /// clock is behind, and to lead again.
+    #[test]
+    fn the_clock_may_be_behind_the_timers() {
+        let ms = Duration::from_millis;
+        for limit in [1, 100] {
+            let mut db = Archipelago::in_memory(Options::default()).unwrap();
+            for life in [50, 60, 80, 100, 130] {
+                db.link_for(&format!("a{life}"), "b", ms(life)).unwrap();
+            }
+            assert!(db.expire_some(ms(110), limit).1);
+            db.ahead = 0;
+            db.advance(ms(70));
+            db.link_for("late", "b", ms(5)).unwrap();
+            let _ = db.expire_some(ms(72), limit);
+            assert!(db.linked("late", "b") && !db.linked("a60", "b"));
+            db.advance(ms(75));
+            assert!(!db.linked("late", "b"));
+            db.advance(ms(100));
+            assert_eq!(db.link_count(), 1);
+            while db.expire_some(ms(130), limit).1 {}
+            assert!(db.is_empty());
+            db.check();
+        }
     }
 
     /// Things come and go forever, but only a few at a time.

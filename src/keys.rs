@@ -26,6 +26,8 @@ pub(crate) struct Keys {
     /// Where each key is: start and length, packed.
     spans: Vec<u64>,
     free: BinaryHeap<Reverse<u32>>,
+    /// How often each number has been freed since the table was made.
+    freed: Vec<u32>,
     /// Where keys used to be, by length in words. Keys take whole words, so that
     /// a new key can often take the place of an old one.
     holes: Vec<Vec<u64>>,
@@ -50,6 +52,7 @@ impl Keys {
             bytes: Vec::new(),
             spans: Vec::new(),
             free: BinaryHeap::new(),
+            freed: Vec::new(),
             holes: vec![Vec::new(); MAX_KEY / 8 + 1],
             table: vec![Slot::default(); 16],
             seeds: [seed(0), seed(1)],
@@ -176,6 +179,14 @@ impl Keys {
         let len = (span & ((1 << LEN_BITS) - 1)) as usize;
         self.holes[len.div_ceil(8)].push(span >> LEN_BITS);
         self.free.push(Reverse(id));
+        if self.freed.len() <= id as usize {
+            self.freed.resize(id as usize + 1, 0);
+        }
+        self.freed[id as usize] = self.freed[id as usize].wrapping_add(1);
+    }
+
+    pub fn times_freed(&self, id: u32) -> u32 {
+        self.freed.get(id as usize).copied().unwrap_or(0)
     }
 
     fn rebuild(&mut self, size: usize) {

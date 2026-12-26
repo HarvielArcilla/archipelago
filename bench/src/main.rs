@@ -1,6 +1,7 @@
 //! Simulations of three workloads against Archipelago and other databases.
 //! `run.sh` starts the databases and calls this.
 mod labels;
+mod social;
 mod stores;
 mod world;
 
@@ -286,6 +287,13 @@ impl Running {
         }
         Running { process, dir, address }
     }
+    /// Processor seconds used so far.
+    fn cpu(&self) -> f64 {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.process.id())).unwrap();
+        let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+        let ticks = |i: usize| fields[i].parse::<f64>().unwrap();
+        (ticks(11) + ticks(12)) / 100.0
+    }
     fn info(&self, field: &str) -> u64 {
         use std::io::{Read, Write};
         let mut net = std::net::TcpStream::connect(&self.address).unwrap();
@@ -386,6 +394,106 @@ fn followers() {
     println!("snapshot, or {log:.1} s if the leader has not compacted its log.");
 }
 
+/// How much of the work of the device fleet a coordinator is spared.
+fn shards() {
+    println!("\n### Shards\n");
+    println!("The device fleet, with each device reporting to one shard. Processor time that");
+    println!("each server used for the same calls, in seconds.\n");
+    println!("| Setup | calls | one server | coordinator | busiest shard | merges and splits seen by the coordinator |");
+    println!("|---|---|---|---|---|---|");
+    let w = world::fleet(50_000, 300_000);
+    // Devices in the order of a walk through the mesh, so that neighbors are close.
+    let mut near = vec![Vec::new(); w.things];
+    for &(a, b, _) in &w.start {
+        near[a as usize].push(b);
+        near[b as usize].push(a);
+    }
+    let mut place = vec![usize::MAX; w.things];
+    let mut walk: Vec<u32> = Vec::new();
+    for v in 0..w.things as u32 {
+        let mut at = walk.len();
+        if place[v as usize] == usize::MAX {
+            place[v as usize] = at;
+            walk.push(v);
+        }
+        while at < walk.len() {
+            for &x in &near[walk[at] as usize] {
+                if place[x as usize] == usize::MAX {
+                    place[x as usize] = walk.len();
+                    walk.push(x);
+                }
+            }
+            at += 1;
+        }
+    }
+    let run = |links: &[&Running], islands: &Running, by_place: bool| -> usize {
+        let mut nets: Vec<Resp> = links.iter().map(|s| Resp::connect(&s.address)).collect();
+        let mut asks = Resp::connect(&islands.address);
+        let mut now = w.start_clock;
+        let key = |v: u32| format!("thing:{v}");
+        let n = nets.len();
+        let link = |nets: &mut Vec<Resp>, a: u32, b: u32, life: u64| {
+            let shard = if by_place { place[a as usize] * n / w.things } else { a as usize % n };
+            nets[shard].queue(&["LINK", &key(a), &key(b), "PX", &life.to_string()]);
+        };
+        for net in &mut nets {
+            net.ask(&["ADVANCE", &now.to_string()]);
+        }
+        for &(a, b, until) in &w.start {
+            link(&mut nets, a, b, until - now);
+        }
+        nets.iter_mut().for_each(Resp::flush);
+        let begin = links.iter().map(|s| s.cpu()).collect::<Vec<_>>();
+        let begin_islands = islands.cpu();
+        for call in &w.calls {
+            match *call {
+                Call::Link(a, b, until) => link(&mut nets, a, b, until - now),
+                Call::Clock(t) => {
+                    now = t;
+                    nets.iter_mut().for_each(|n| n.queue(&["ADVANCE", &t.to_string()]));
+                    nets.iter_mut().for_each(Resp::flush);
+                    asks.flush();
+                }
+                Call::Check(v) => asks.queue(&["ISLAND", &key(v)]),
+                Call::Unlink(..) => unreachable!("the fleet only lets links expire"),
+            }
+        }
+        nets.iter_mut().for_each(Resp::flush);
+        asks.flush();
+        CPU.with_borrow_mut(|c| {
+            c.0 = islands.cpu() - begin_islands;
+            c.1 = links.iter().zip(begin).map(|(s, b)| s.cpu() - b).fold(0.0, f64::max);
+        });
+        w.calls.len()
+    };
+    thread_local!(static CPU: std::cell::RefCell<(f64, f64)> = const { std::cell::RefCell::new((0.0, 0.0)) });
+    let flags = ["--manual-clock", "--sync", "everysec"];
+    let one = Running::new(7501, &flags);
+    let calls = run(&[&one], &one, true);
+    println!("| 1 server | {calls} | {:.2} | | | |", CPU.with_borrow(|c| c.0));
+    drop(one);
+    for (n, by_place) in [(2u32, false), (4, false), (8, false), (2, true), (4, true), (8, true)] {
+        let count = n.to_string();
+        let coordinator = Running::new(7501, &[&flags[..], &["--shards", &count]].concat());
+        let all: Vec<Running> = (0..n)
+            .map(|i| {
+                let i_text = i.to_string();
+                let own = ["--coordinator", &coordinator.address, "--shard", &i_text];
+                Running::new(7502 + i as u16, &[&flags[..], &own].concat())
+            })
+            .collect();
+        while coordinator.info("shards_complete") < n as u64 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let refs: Vec<&Running> = all.iter().collect();
+        let calls = run(&refs, &coordinator, by_place);
+        let (c, s) = CPU.with_borrow(|c| *c);
+        let how = if by_place { "by place" } else { "at random" };
+        let changes = coordinator.info("changes");
+        println!("| {n} shards, devices {how} | {calls} | | {c:.2} | {s:.2} | {} |", changes);
+    }
+}
+
 fn worlds() -> [World; 3] {
     [world::fraud(100_000, 40_000), world::fleet(50_000, 200_000), world::outage(200_000, 200_000)]
 }
@@ -419,6 +527,8 @@ fn main() {
             }
             main_link(stores);
         }
+        "social" => social::run(),
+        "shards" => shards(),
         "dark" => {
             let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(&env("ARCHIPELAGO")))];
             if let Ok(at) = std::env::var("REDIS") {
@@ -439,6 +549,7 @@ fn main() {
                     w,
                     vec![
                         Box::new(InProcess::new("Archipelago, in process", 512)),
+                        Box::new(InProcess::with_handles()),
                         Box::new(InProcess::new("... without the short look", 0)),
                         Box::new(LabelStore::new(true)),
                         Box::new(LabelStore::new(false)),
@@ -458,6 +569,8 @@ fn main() {
             }
         }
         "followers" => followers(),
-        _ => panic!("use: algorithms, load, followers, databases, dark or main-link"),
+        _ => {
+            panic!("use: algorithms, load, followers, databases, dark, main-link, social or shards")
+        }
     }
 }

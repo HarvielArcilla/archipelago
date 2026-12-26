@@ -234,6 +234,8 @@ pub(crate) struct Graph {
     /// so all such looks together cost no more than a constant number per
     /// update, which keeps the amortized bound. Lean: never_overdrawn.
     savings: u64,
+    /// Tree edges that came and went, if somebody wants to know.
+    pub news: Option<Vec<(bool, [u32; 2])>>,
 }
 
 /// Runs `$body` with `$l` bound to level `$i`.
@@ -271,6 +273,7 @@ impl Graph {
             next_tag: 1 << 63,
             glance: glance as u64,
             savings: 0,
+            news: None,
         }
     }
 
@@ -287,6 +290,16 @@ impl Graph {
         let name = self.fresh_name();
         self.base.tours.set_tag(self.root(v), name);
         self.islands += 1;
+    }
+
+    /// The ends of every tree edge.
+    pub fn forest(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.edges.iter().filter(|e| e.kind == Kind::Tree).map(|e| e.ends)
+    }
+
+    /// Whether edge `e` is in the graph and holds an island together.
+    pub fn is_tree(&self, e: u32) -> bool {
+        self.edges.get(e as usize).is_some_and(|e| e.kind == Kind::Tree)
     }
 
     pub fn holds(&self, v: u32) -> bool {
@@ -334,13 +347,19 @@ impl Graph {
         self.base.tours.set_value(v, counts);
     }
 
-    /// The lowest vertex and the identifier of every island, and the next
-    /// identifier.
-    pub fn save_names(&self) -> (Vec<(u32, IslandId)>, u64) {
-        let mut seen = std::collections::HashSet::new();
-        let held = (0..self.vertices).filter(|&v| self.base.tours.holds(v));
-        let first = held.filter(|&v| seen.insert(self.root(v)));
-        (first.map(|v| (v, self.name(self.root(v)))).collect(), self.next_name)
+    /// The lowest vertex and the identifier of every island.
+    pub fn names(&self) -> impl Iterator<Item = (u32, IslandId)> + '_ {
+        let mut seen = vec![false; self.base.tours.block_count()];
+        let held = (0..self.vertices).filter(|&v| self.holds(v));
+        held.filter_map(move |v| {
+            let root = self.root(v);
+            let new = !std::mem::replace(&mut seen[root as usize], true);
+            new.then(|| (v, self.name(root)))
+        })
+    }
+
+    pub fn next_name(&self) -> u64 {
+        self.next_name
     }
 
     fn set_edge(&mut self, e: u32, edge: Edge) {
@@ -365,10 +384,17 @@ impl Graph {
         let (kept, absorbed) = if rank(ru) > rank(rv) { (ru, rv) } else { (rv, ru) };
         let (kept, absorbed) = (self.name(kept), self.name(absorbed));
         self.edges[e as usize].kind = Kind::Tree;
+        self.tell(true, e);
         let root = self.base.tours.link(u, v, e, true); // Lean: add_across
         self.base.tours.set_tag(root, kept.0);
         self.islands -= 1;
         Some(Change::Merged { kept, absorbed })
+    }
+
+    fn tell(&mut self, added: bool, e: u32) {
+        if let Some(news) = &mut self.news {
+            news.push((added, self.edges[e as usize].ends));
+        }
     }
 
     /// Removes edge `e`, which must be present.
@@ -383,6 +409,7 @@ impl Graph {
             return None;
         }
         debug_assert_eq!(kind, Kind::Tree);
+        self.tell(false, e);
         let name = self.name(self.root(u));
         for i in 0..=level {
             at!(mut self, i, l => l.tours.cut(e));
@@ -429,6 +456,7 @@ impl Graph {
             let Edge { ends: [u, v], kind, level, .. } = self.edges[e as usize];
             self.edges[e as usize].kind = Kind::Absent;
             if kind == Kind::Tree {
+                self.tell(false, e);
                 trees.push(e);
             } else {
                 at!(mut self, level as usize, l => l.remove_spare(&mut self.edges, e));
@@ -655,6 +683,7 @@ impl Graph {
     /// Turns level-`i` edge `e`, no longer in any list, into a tree edge.
     fn join(&mut self, e: u32, i: usize) {
         self.edges[e as usize].kind = Kind::Tree;
+        self.tell(true, e);
         let [a, b] = self.edges[e as usize].ends;
         for j in 0..=i {
             at!(mut self, j, l => {
@@ -666,7 +695,7 @@ impl Graph {
     }
 
     /// Builds a graph at once, in time linear in its size apart from sorting
-    /// out islands. `names` are as from [`save_names`](Self::save_names).
+    /// out islands. `names` are as from [`names`](Self::names).
     pub fn build(
         glance: usize,
         alive: usize,

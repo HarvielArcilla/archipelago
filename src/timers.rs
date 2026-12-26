@@ -22,11 +22,13 @@ pub(crate) struct Timers {
     slots: Vec<Vec<Timer>>,
     /// Which slots of each level are in use.
     used: [u64; LEVELS],
+    /// What is left of the slot whose time has come.
+    open: Vec<Timer>,
 }
 
 impl Timers {
     pub fn new(now: u64) -> Self {
-        Timers { now, slots: vec![Vec::new(); LEVELS << BITS], used: [0; LEVELS] }
+        Timers { now, slots: vec![Vec::new(); LEVELS << BITS], used: [0; LEVELS], open: Vec::new() }
     }
 
     /// `timer` must be due after now.
@@ -38,12 +40,40 @@ impl Timers {
         self.slots[(level << BITS) as usize + slot as usize].push(timer);
     }
 
+    /// What `set` counts from.
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
     /// Moves on to `to`, passing each timer that is due to `ring`. That may
-    /// return a later time to set it to.
-    pub fn advance(&mut self, to: u64, mut ring: impl FnMut(Timer) -> Option<u64>) {
-        while let Some(level) = self.used.iter().position(|&u| u != 0) {
+    /// return a later time to set it to. Stops after about `limit` timers, and
+    /// returns whether it got there. If not, call it again before setting
+    /// anything that is due by `to`.
+    pub fn advance(
+        &mut self,
+        to: u64,
+        mut limit: usize,
+        mut ring: impl FnMut(Timer) -> Option<u64>,
+    ) -> bool {
+        if to < self.now {
+            return true;
+        }
+        loop {
+            while let Some(timer) = self.open.pop() {
+                if timer.due > to {
+                    self.set(timer);
+                } else if let Some(due) = ring(timer) {
+                    debug_assert!(due > to);
+                    self.set(Timer { due, ..timer });
+                }
+                limit = limit.saturating_sub(1);
+                if limit == 0 {
+                    return false;
+                }
+            }
             // The slots of a level all start before those of the next one, and
             // only slots ahead of now are in use.
+            let Some(level) = self.used.iter().position(|&u| u != 0) else { break };
             let slot = self.used[level].trailing_zeros();
             let shift = level as u32 * BITS;
             let above = self.now.checked_shr(shift + BITS).unwrap_or(0);
@@ -53,17 +83,10 @@ impl Timers {
             }
             self.now = start;
             self.used[level] &= !(1 << slot);
-            let at = (level << BITS) + slot as usize;
-            for timer in std::mem::take(&mut self.slots[at]) {
-                if timer.due > to {
-                    self.set(timer);
-                } else if let Some(due) = ring(timer) {
-                    debug_assert!(due > to);
-                    self.set(Timer { due, ..timer });
-                }
-            }
+            self.open = std::mem::take(&mut self.slots[(level << BITS) + slot as usize]);
         }
         self.now = to;
+        true
     }
 }
 
@@ -89,19 +112,21 @@ mod tests {
                     waiting.insert(round, due);
                 }
                 let to = now + random() % (1 << (random() % 24));
-                timers.advance(to, |t| {
+                let mut ring = |t: Timer| {
                     assert_eq!(waiting.remove(&t.link), Some(t.due), "rings once");
                     assert!(t.due <= to);
-                    let again = t.link % 4 == 0 && random() % 2 == 0;
+                    let again = t.link.is_multiple_of(4) && random() & 1 == 0;
                     again.then(|| {
                         waiting.insert(t.link, to + 5);
                         to + 5
                     })
-                });
+                };
+                let limit = if round % 2 == 0 { usize::MAX } else { 1 + round as usize % 3 };
+                while !timers.advance(to, limit, &mut ring) {}
                 now = to;
                 assert!(waiting.values().all(|&due| due > now));
             }
-            timers.advance(u64::MAX - 1, |t| {
+            timers.advance(u64::MAX - 1, usize::MAX, |t| {
                 waiting.remove(&t.link).unwrap();
                 None
             });

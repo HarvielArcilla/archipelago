@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 284" role="img" aria-label="Links that run out break an island only when no other link holds it together">
+<title>Links that run out break an island only when no other link holds it together</title>
+<style>
+svg { --bg: #ffffff; --ink: #191919; --soft: #666666; --line: #c9c9c9; --box: #f5f5f5;
+  --blue: #257de0; --orange: #f47230; --aqua: #00b894; }
+@media (prefers-color-scheme: dark) { svg { --bg: #191919; --ink: #efefef; --soft: #9c9c9c;
+  --line: #4a4a4a; --box: #242424; --blue: #338ced; --orange: #e76624; --aqua: #00a888; } }
+text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans", sans-serif; fill: var(--ink); }
+.b { font-weight: 600; } .s { fill: var(--soft); font-size: 14px; } .m { text-anchor: middle; } .e { text-anchor: end; }
+</style>
+<rect width="640" height="284" rx="10" fill="var(--bg)"/>
+<text x="110" y="34" class="b m">Links are renewed</text>
+<polygon points="62,76 132,81 152,151 147,211 82,201 97,136" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<line x1="62" y1="76" x2="132" y2="81" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="62" y1="76" x2="97" y2="136" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="132" y1="81" x2="97" y2="136" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="97" y1="136" x2="152" y2="151" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="97" y1="136" x2="82" y2="201" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="82" y1="201" x2="147" y2="211" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<circle cx="62" cy="76" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="132" cy="81" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="97" cy="136" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="152" cy="151" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="82" cy="201" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="147" cy="211" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<text x="110" y="262" class="s m">one island of 6</text>
+<text x="316" y="34" class="b m">One link runs out</text>
+<polygon points="268,76 338,81 358,151 353,211 288,201 303,136" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<line x1="268" y1="76" x2="338" y2="81" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="268" y1="76" x2="303" y2="136" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="338" y1="81" x2="303" y2="136" stroke="var(--line)" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 6"/>
+<line x1="303" y1="136" x2="358" y2="151" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="303" y1="136" x2="288" y2="201" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="288" y1="201" x2="353" y2="211" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<circle cx="268" cy="76" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="338" cy="81" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="303" cy="136" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="358" cy="151" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="288" cy="201" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="353" cy="211" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<text x="316" y="262" class="s m">still one island</text>
+<text x="522" y="34" class="b m">Another runs out</text>
+<polygon points="474,76 544,81 564,151 509,136" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<polygon points="494,201 559,211" fill="var(--orange)" stroke="var(--orange)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<line x1="474" y1="76" x2="544" y2="81" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="474" y1="76" x2="509" y2="136" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="544" y1="81" x2="509" y2="136" stroke="var(--line)" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 6"/>
+<line x1="509" y1="136" x2="564" y2="151" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<line x1="509" y1="136" x2="494" y2="201" stroke="var(--line)" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 6"/>
+<line x1="494" y1="201" x2="559" y2="211" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
+<circle cx="474" cy="76" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="544" cy="81" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="509" cy="136" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="564" cy="151" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="494" cy="201" r="8" fill="var(--orange)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="559" cy="211" r="8" fill="var(--orange)" stroke="var(--bg)" stroke-width="2"/>
+<text x="522" y="262" class="s m">two islands: 4 and 2</text>
+
+</svg>

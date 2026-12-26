@@ -21,7 +21,7 @@ use std::time::Duration;
 
 /// Changes when servers of different versions can no longer talk, or would make
 /// something else of the same log.
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// A leader that is silent for this long is gone.
 const SILENCE: Duration = Duration::from_secs(5);
@@ -169,7 +169,7 @@ pub(crate) fn follow_forever(shared: &Shared) {
     }
 }
 
-fn connect(address: &str) -> io::Result<TcpStream> {
+pub(crate) fn connect(address: &str) -> io::Result<TcpStream> {
     let mut end = Err(failed("the address leads nowhere"));
     for a in address.to_socket_addrs()? {
         end = TcpStream::connect_timeout(&a, SILENCE);
@@ -184,7 +184,7 @@ fn connect(address: &str) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-fn line(reader: &mut impl BufRead) -> io::Result<String> {
+pub(crate) fn line(reader: &mut impl BufRead) -> io::Result<String> {
     let mut line = String::new();
     reader.take(1 << 12).read_line(&mut line)?;
     match line.trim_end().strip_prefix("-ERR ") {
@@ -234,15 +234,21 @@ fn follow(shared: &Shared, leader: &str, turn: u64) -> io::Result<()> {
             }
         };
         let whole = crate::log::whole_frames(&waiting)?;
-        let mut state = shared.write();
-        if shared.turn() != turn {
-            return Ok(());
+        // A piece at a time, so that questions get their turn.
+        for piece in crate::log::pieces(&waiting[..whole]) {
+            let mut state = shared.write();
+            if shared.turn() != turn {
+                return Ok(());
+            }
+            let State { db, history, news, .. } = &mut *state;
+            history.record(db.follow(piece));
+            db.take_news();
+            *news = Some(written);
+            position = db.position();
         }
-        let State { db, history, news, .. } = &mut *state;
-        history.record(db.follow(&waiting[..whole]));
-        *news = Some(written);
-        position = db.position();
-        drop(state);
+        if whole == 0 {
+            shared.write().news = Some(written);
+        }
         waiting.drain(..whole);
         shared.save(position, shared.config.sync == Sync::Always);
     }

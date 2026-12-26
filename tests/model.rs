@@ -810,3 +810,23 @@ fn renewals_can_run_at_the_same_time() {
     assert!((0..100).all(|v| db.time_left(&name(v), &name(v + 1)) == Some(longest[v])));
     assert_eq!(db.island("k0").unwrap().size, 101);
 }
+
+#[test]
+fn a_handle_finds_only_its_own_thing() {
+    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let ms = Duration::from_millis;
+    db.link_for("a", "b", ms(10)).unwrap();
+    let (a, b) = (db.handle("a").unwrap(), db.handle("b").unwrap());
+    assert_eq!(db.island_of(a), db.island("a"));
+    assert!(db.renew_by(a, b, ms(20)).unwrap());
+    db.advance(ms(10));
+    assert!(db.linked("a", "b"));
+    db.advance(ms(20));
+    assert!(db.island_of(a).is_none());
+    // Both numbers are used again, once by a thing with the same key.
+    db.link("a", "c").unwrap();
+    assert!(db.island_of(a).is_none() && db.island_of(b).is_none());
+    assert!(!db.renew_by(a, b, ms(9)).unwrap());
+    assert_eq!(db.island_of(db.handle("a").unwrap()).unwrap().size, 2);
+    assert!(db.handle("b").is_none());
+}

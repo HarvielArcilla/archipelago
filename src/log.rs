@@ -10,18 +10,18 @@
 //!
 //! A follower's log holds the same bytes as its leader's.
 
-use crate::engine::Image;
+use crate::engine::{Engine, Image};
 use crate::graph::{IslandId, COUNTERS};
 use crate::keys::{Keys, MAX_KEY};
 use crate::lineage::Branch;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const MAGIC: &[u8; 8] = b"ARCHIP05";
+const MAGIC: &[u8; 8] = b"ARCHIP06";
 
 /// One change to the engine, in terms of vertex numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,9 +34,16 @@ pub(crate) enum Op<'a> {
     Advance(u64),
     /// A server starts to lead here.
     Lead(Branch),
+    /// These links go, each given as two vertices of four bytes.
+    Drop(&'a [u8]),
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
+    !crc32_more(!0, bytes)
+}
+
+/// The checksum in the making after some more bytes.
+fn crc32_more(mut c: u32, bytes: &[u8]) -> u32 {
     // Eight tables take eight bytes per step.
     static TABLES: [[u32; 256]; 8] = {
         let mut t = [[0; 256]; 8];
@@ -58,12 +65,11 @@ fn crc32(bytes: &[u8]) -> u32 {
         t
     };
     let (chunks, tail) = bytes.as_chunks::<8>();
-    let mut c = !0u32;
     for b in chunks {
         let x = u64::from_le_bytes(*b) ^ c as u64;
         c = (0..8).fold(0, |sum, i| sum ^ TABLES[7 - i][(x >> (8 * i)) as usize & 255]);
     }
-    !tail.iter().fold(c, |c, &b| TABLES[0][((c ^ b as u32) & 255) as usize] ^ (c >> 8))
+    tail.iter().fold(c, |c, &b| TABLES[0][((c ^ b as u32) & 255) as usize] ^ (c >> 8))
 }
 
 /// Reads fields in order. `None` means the bytes do not make sense.
@@ -128,6 +134,11 @@ fn put_op(out: &mut Vec<u8>, op: &Op) {
             out.push(4);
             out.extend(now.to_le_bytes());
         }
+        Op::Drop(ends) => {
+            out.push(6);
+            out.extend((ends.len() as u32).to_le_bytes());
+            out.extend(*ends);
+        }
         Op::Lead(b) => {
             out.push(5);
             [b.term, b.id, b.at].iter().for_each(|x| out.extend(x.to_le_bytes()));
@@ -142,6 +153,10 @@ fn get_op<'a>(c: &mut Cursor<'a>) -> Option<Op<'a>> {
         2 => Op::Unlink(c.u32()?, c.u32()?),
         3 => Op::Add(c.u32()?, c.u8()?, c.u64()? as i64),
         4 => Op::Advance(c.u64()?),
+        6 => {
+            let n = c.u32()? as usize;
+            Op::Drop(c.take(n).filter(|_| n.is_multiple_of(8))?)
+        }
         5 => Op::Lead(Branch { term: c.u64()?, id: c.u64()?, at: c.u64()? }),
         _ => return None,
     })
@@ -166,46 +181,80 @@ pub(crate) struct Past {
     pub changes: u64,
 }
 
-/// Turns a database into the payload of a snapshot.
+/// A snapshot on its way to a file, a piece at a time.
+pub(crate) struct Sink {
+    file: File,
+    bytes: Vec<u8>,
+    checksum: u32,
+    len: u64,
+}
+
+impl Sink {
+    /// Writes out what there is once it is enough to be worth it.
+    fn pass_on(&mut self, enough: usize) -> io::Result<()> {
+        if self.bytes.len() >= enough {
+            self.checksum = crc32_more(self.checksum, &self.bytes);
+            self.len += self.bytes.len() as u64;
+            self.file.write_all(&self.bytes)?;
+            self.bytes.clear();
+        }
+        Ok(())
+    }
+
+    /// Writes a list, with its length first.
+    fn list<T>(
+        &mut self,
+        len: usize,
+        items: impl Iterator<Item = T>,
+        put: impl Fn(&mut Vec<u8>, T),
+    ) -> io::Result<()> {
+        self.bytes.extend((len as u64).to_le_bytes());
+        let mut n = 0;
+        for item in items {
+            put(&mut self.bytes, item);
+            self.pass_on(1 << 20)?;
+            n += 1;
+        }
+        debug_assert_eq!(n, len);
+        Ok(())
+    }
+}
+
+/// Writes a database as the payload of a snapshot. Needs little memory of its
+/// own, however large the database.
 pub(crate) fn encode(
+    out: &mut Sink,
     hub_limit: Option<u32>,
     counters: &[String],
     keys: &Keys,
-    image: &Image,
+    engine: &Engine,
     past: &Past,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    let count = |out: &mut Vec<u8>, n: usize| out.extend((n as u64).to_le_bytes());
-    out.extend(hub_limit.map_or(u64::MAX, u64::from).to_le_bytes());
-    count(&mut out, counters.len());
-    counters.iter().for_each(|c| put_str(&mut out, c));
-    out.extend(image.clock.to_le_bytes());
-    count(&mut out, keys.capacity());
-    for (id, counts) in (0..).zip(&image.counts) {
-        if !keys.holds(id) {
+) -> io::Result<()> {
+    let graph = engine.graph();
+    let ids = 0..keys.capacity() as u32;
+    out.bytes.extend(hub_limit.map_or(u64::MAX, u64::from).to_le_bytes());
+    out.list(counters.len(), counters.iter(), |out, c| put_str(out, c))?;
+    out.bytes.extend(engine.clock().to_le_bytes());
+    out.list(keys.capacity(), ids, |out, id| {
+        if keys.holds(id) {
+            put_str(out, keys.name(id));
+            graph.counts(id).iter().for_each(|c| out.extend(c.to_le_bytes()));
+        } else {
             out.extend(FREE.to_le_bytes());
-            continue;
         }
-        put_str(&mut out, keys.name(id));
-        counts.iter().for_each(|c| out.extend(c.to_le_bytes()));
-    }
-    count(&mut out, image.hubs.len());
-    image.hubs.iter().for_each(|h| out.extend(h.to_le_bytes()));
-    count(&mut out, image.links.len());
-    for ([u, v], deadline) in &image.links {
-        put_op(&mut out, &Op::Link(*u, *v, *deadline));
-    }
-    count(&mut out, image.names.len());
-    for (v, id) in &image.names {
+    })?;
+    out.list(engine.hubs().count(), engine.hubs(), |out, h| out.extend(h.to_le_bytes()))?;
+    out.list(engine.link_count(), engine.all_links(), |out, ([u, v], deadline)| {
+        put_op(out, &Op::Link(u, v, deadline));
+    })?;
+    out.list(graph.island_count(), graph.names(), |out, (v, id)| {
         out.extend(v.to_le_bytes());
         out.extend(id.0.to_le_bytes());
-    }
-    out.extend(image.next_name.to_le_bytes());
-    out.extend(past.position.to_le_bytes());
-    out.extend(past.changes.to_le_bytes());
-    count(&mut out, past.lineage.len());
-    past.lineage.iter().for_each(|b| put_op(&mut out, &Op::Lead(*b)));
-    out
+    })?;
+    [graph.next_name(), past.position, past.changes]
+        .iter()
+        .for_each(|x| out.bytes.extend(x.to_le_bytes()));
+    out.list(past.lineage.len(), past.lineage.iter(), |out, b| put_op(out, &Op::Lead(*b)))
 }
 
 impl Snapshot {
@@ -286,12 +335,16 @@ pub(crate) fn each_op(log: &[u8], mut f: impl FnMut(Op)) {
     }
 }
 
+/// The most links that one [`Op::Drop`] can have.
+pub(crate) const MAX_DROP: usize = 4096;
+const MAX_FRAME: usize = 8 * MAX_DROP + 100;
+
 /// How many bytes at the start of `bytes` are whole frames. Fails if a frame is
 /// damaged rather than incomplete.
 pub(crate) fn whole_frames(bytes: &[u8]) -> io::Result<usize> {
     let mut c = Cursor(bytes);
     while let Some(len) = Cursor(c.0).u32() {
-        if len as usize > 4 * MAX_KEY + 100 {
+        if len as usize > MAX_FRAME {
             return Err(bad("a log entry is too long"));
         }
         if c.0.len() < 8 + len as usize {
@@ -303,6 +356,22 @@ pub(crate) fn whole_frames(bytes: &[u8]) -> io::Result<usize> {
         }
     }
     Ok(bytes.len() - c.0.len())
+}
+
+/// Divides whole frames into pieces of whole frames that are not too long.
+pub(crate) fn pieces(mut frames: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let mut end = 0;
+        while let Some(len) = Cursor(&frames[end..]).u32() {
+            if end > 0 && end + len as usize > MAX_FRAME {
+                break;
+            }
+            end += 8 + len as usize;
+        }
+        let (piece, rest) = frames.split_at(end);
+        frames = rest;
+        (end > 0).then_some(piece)
+    })
 }
 
 /// An open database directory.
@@ -378,7 +447,7 @@ impl Job {
         self.logs.clone().map(|n| read_log(&self.dir, n).and_then(whole_log(n)))
     }
 
-    pub fn write(&self, payload: &[u8]) -> io::Result<()> {
+    pub fn write(&self, payload: impl FnOnce(&mut Sink) -> io::Result<()>) -> io::Result<()> {
         write_snapshot(&self.dir.join("snapshot.new"), payload)
     }
 
@@ -411,9 +480,12 @@ fn bad(what: impl Into<String>) -> io::Error {
 }
 
 impl Log {
-    /// Opens `dir`. `fresh` is the payload of the first snapshot if the database
-    /// is new, in which case nothing is found.
-    pub fn open(dir: &Path, fresh: &[u8]) -> io::Result<(Self, Option<Found>)> {
+    /// Opens `dir`. `fresh` writes the payload of the first snapshot if the
+    /// database is new, in which case nothing is found.
+    pub fn open(
+        dir: &Path,
+        fresh: impl FnOnce(&mut Sink) -> io::Result<()>,
+    ) -> io::Result<(Self, Option<Found>)> {
         fs::create_dir_all(dir)?;
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| {
@@ -594,7 +666,10 @@ impl Log {
     }
 
     /// Starts a new generation from a snapshot's payload and deletes the old one.
-    pub fn compact(&mut self, snapshot: &[u8]) -> io::Result<()> {
+    pub fn compact(
+        &mut self,
+        snapshot: impl FnOnce(&mut Sink) -> io::Result<()>,
+    ) -> io::Result<()> {
         // Should the snapshot fail, the old generation must still be whole.
         self.take().save(true)?;
         let tmp = self.dir.join("snapshot.tmp");
@@ -658,14 +733,23 @@ fn frame<'a>(c: &mut Cursor<'a>) -> Option<&'a [u8]> {
     c.take(len).filter(|p| crc32(p) == crc)
 }
 
-fn write_snapshot(path: &Path, payload: &[u8]) -> io::Result<()> {
+fn write_snapshot(
+    path: &Path,
+    payload: impl FnOnce(&mut Sink) -> io::Result<()>,
+) -> io::Result<()> {
     let mut file = File::create(path)?;
+    // The checksum and the length come first but are known last.
+    file.write_all(&[0; 24])?;
+    let mut sink = Sink { file, bytes: Vec::new(), checksum: !0, len: 0 };
+    payload(&mut sink)?;
+    sink.pass_on(0)?;
+    let Sink { mut file, checksum, len, .. } = sink;
+    file.seek(SeekFrom::Start(0))?;
     file.write_all(MAGIC)?;
     // A snapshot can pass 4 GiB, so it always uses the long length.
     file.write_all(&u32::MAX.to_le_bytes())?;
-    file.write_all(&crc32(payload).to_le_bytes())?;
-    file.write_all(&(payload.len() as u64).to_le_bytes())?;
-    file.write_all(payload)?;
+    file.write_all(&(!checksum).to_le_bytes())?;
+    file.write_all(&len.to_le_bytes())?;
     file.sync_all()
 }
 

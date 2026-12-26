@@ -782,7 +782,31 @@ theorem confirmed_survives {l c f best : List (Rec α)} {present : List (List (R
     change sessions best ≤ sessions f at this
     omega
 
-/-! ## Sharding (not in the code yet) -/
+/-! ## Slices
+
+A mass expiry is done a slice at a time, so that others get a turn. -/
+
+/-- `G` without a set of links. -/
+def without (G D : Links α) : Links α := fun a b => G a b ∧ ¬ D a b
+
+/-- Slices come to the same as one removal, however the links are divided. -/
+theorem slices_agree {D E : Links α} :
+    Conn (without (without G D) E) a b ↔ Conn (without G fun x y => D x y ∨ E x y) a b :=
+  ⟨Conn.mono fun _ _ h => ⟨h.1.1, fun k => k.elim h.1.2 h.2⟩,
+    Conn.mono fun _ _ h => ⟨⟨h.1, fun k => h.2 (.inl k)⟩, fun k => h.2 (.inr k)⟩⟩
+
+/-- Between slices, nothing is connected that was not before, and nothing that
+belongs together in the end is apart. -/
+theorem slices_stay_between {D E : Links α} :
+    (Conn (without G fun x y => D x y ∨ E x y) a b → Conn (without G D) a b) ∧
+      (Conn (without G D) a b → Conn G a b) :=
+  ⟨Conn.mono fun _ _ h => ⟨h.1, fun k => h.2 (.inl k)⟩, Conn.mono fun _ _ h => h.1⟩
+
+/-! ## Shards
+
+Each shard keeps its own links and their deadlines. It tells the coordinator only
+which links make up its spanning forest. -/
+
 
 /-- If every shard sends links with the same islands as all of its own, such as
 a spanning forest, the coordinator gets the islands of the whole. -/
@@ -792,6 +816,84 @@ theorem merge_forests {ι : Type} {F G : ι → Links α}
   constructor
   · exact Conn.lift fun x y ⟨i, e⟩ => ((h i x y).1 (.link e)).mono fun _ _ e => ⟨i, e⟩
   · exact Conn.lift fun x y ⟨i, e⟩ => ((h i x y).2 (.link e)).mono fun _ _ e => ⟨i, e⟩
+
+/-- The union of two sets of links. -/
+def both (F G : Links α) : Links α := fun a b => F a b ∨ G a b
+
+/-- When a shard comes back, its forest may consist of other links, though it has
+the same islands. If the new links are added before the old ones go, no island of
+the whole changes at any time. `R` is what the other shards sent. -/
+theorem swap_is_invisible {F F' R : Links α} (same : ∀ a b, Conn F a b ↔ Conn F' a b) :
+    (Conn (both (both F F') R) a b ↔ Conn (both F R) a b) ∧
+      (Conn (both F' R) a b ↔ Conn (both F R) a b) := by
+  have left : ∀ {F : Links α} {x y}, Conn F x y → Conn (both F R) x y :=
+    fun h => h.mono fun _ _ e => .inl e
+  have right : ∀ {F : Links α} {x y}, R x y → Conn (both F R) x y := fun e => .link (.inr e)
+  refine ⟨⟨Conn.lift ?_, Conn.mono fun _ _ e => e.elim (.inl ∘ .inl) .inr⟩,
+    ⟨Conn.lift ?_, Conn.lift ?_⟩⟩
+  · rintro x y ((e | e) | e)
+    · exact .link (.inl e)
+    · exact left ((same x y).2 (.link e))
+    · exact right e
+  · rintro x y (e | e)
+    · exact left ((same x y).2 (.link e))
+    · exact right e
+  · rintro x y (e | e)
+    · exact left ((same x y).1 (.link e))
+    · exact right e
+
+/-- A mended break: the shard drops one link and adds another in a single step,
+and the coordinator's islands stay as they are. -/
+theorem mending_stays_local {F F' R : Links α} (same : ∀ a b, Conn F a b ↔ Conn F' a b) :
+    Conn (both F' R) a b ↔ Conn (both F R) a b :=
+  (swap_is_invisible same).2
+
+/-- Several shards may hold the same link. The coordinator keeps it for as long as
+one of them claims it, which is the union of their forests. -/
+theorem kept_while_claimed {ι : Type} {F : ι → Links α} {i : ι} {x y : α} :
+    (∃ j, j ≠ i ∧ F j x y) ∨ F i x y ↔ ∃ j, F j x y := by
+  constructor
+  · rintro (⟨j, _, h⟩ | h)
+    · exact ⟨j, h⟩
+    · exact ⟨i, h⟩
+  · rintro ⟨j, h⟩
+    by_cases e : j = i
+    · subst e; exact .inr h
+    · exact .inl ⟨j, e, h⟩
+
+/-! ## Handles
+
+A program may keep a thing's number to skip looking up its name. Numbers are used
+again, so a handle also holds how often its number had been freed. -/
+
+/-- What happens to one number. -/
+inductive Use
+  | taken
+  | freed
+
+def freed : List Use → Nat
+  | [] => 0
+  | .taken :: rest => freed rest
+  | .freed :: rest => freed rest + 1
+
+theorem freed_append (xs ys : List Use) : freed (xs ++ ys) = freed xs + freed ys := by
+  induction xs with
+  | nil => simp [freed]
+  | cons x xs ih => cases x <;> simp [freed, ih] <;> omega
+
+/-- If the count is still the same, the number was not freed in between, so it
+still belongs to the same thing. -/
+theorem handle_is_current {before since : List Use}
+    (same : freed (before ++ since) = freed before) : .freed ∉ since := by
+  rw [freed_append] at same
+  have none : freed since = 0 := by omega
+  clear same
+  induction since with
+  | nil => simp
+  | cons x xs ih =>
+    cases x with
+    | taken => simpa using ih (by simpa [freed] using none)
+    | freed => simp [freed] at none
 
 end Archipelago
 
@@ -808,3 +910,6 @@ end Archipelago
 #print axioms Archipelago.last_piece_is_closed
 #print axioms Archipelago.closed_pieces_are_islands
 #print axioms Archipelago.shed_are_tours
+#print axioms Archipelago.slices_agree
+#print axioms Archipelago.swap_is_invisible
+#print axioms Archipelago.handle_is_current

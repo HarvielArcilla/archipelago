@@ -1,5 +1,5 @@
 //! Runs real servers, kills them, and checks what is left.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -562,9 +562,8 @@ fn the_log_stays_small() {
     let leader = Server::start(&dir_a, &a, &quick);
     let follower = Server::start(&dir_b, &b, &[&quick[..], &["--follow", &a]].concat());
     let mut c = Client::new(&a).unwrap();
-    let start = Instant::now();
     let mut sent = 0;
-    while start.elapsed() < Duration::from_secs(5) {
+    while sent < 300_000 || leader.info("position").parse::<u64>().unwrap() < 9 << 20 {
         let link =
             |i| format!("LINK k{} k{} PX 9\r\n", (sent + i) % 5000, (sent + i) % 4999 + 5000);
         c.send(&(0..1000).map(link).collect::<String>()).unwrap();
@@ -610,4 +609,305 @@ fn links_and_paths_can_be_listed() {
     assert_eq!(server.ask("ISLAND c"), "", "nothing is left of it");
     drop(server);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Three shards and a coordinator, with links that several shards hold. Servers
+/// are killed at random and come back. The islands must be those of all links
+/// that any shard has.
+#[test]
+fn shards_together_have_the_islands_of_the_whole() {
+    let places = places::<4>("shards");
+    let address = places[3].1.clone();
+    let flags = |i: usize| -> Vec<String> {
+        let number = i.to_string();
+        let all = if i == 3 {
+            vec!["--shards", "3", "--counters", "flagged", "--manual-clock"]
+        } else {
+            vec!["--coordinator", &address, "--shard", &number, "--manual-clock"]
+        };
+        all.into_iter().map(String::from).collect()
+    };
+    let start = |i: usize| {
+        let flags = flags(i);
+        let flags: Vec<&str> = flags.iter().map(|s| &**s).collect();
+        Server::start(&places[i].0, &places[i].1, &flags)
+    };
+    let mut servers: Vec<Server> = (0..4).map(start).collect();
+    let settled = |servers: &[Server]| {
+        wait("the coordinator to know everything", || {
+            servers[3].info("shards_complete") == "3"
+                && servers[..3].iter().all(|s| {
+                    s.info("coordinator_connected") == "1" && s.info("coordinator_behind") == "0"
+                })
+        });
+    };
+    settled(&servers);
+    let mut rng = Rng(5);
+    let mut held: Vec<HashMap<(u64, u64), u64>> = vec![HashMap::new(); 3];
+    let mut clock = 0;
+    let n = 120;
+    let mut last = 0;
+    for round in 0..60 {
+        for (i, held) in held.iter_mut().enumerate() {
+            let mut commands = String::new();
+            let count = 1 + rng.below(60);
+            for _ in 0..count {
+                let a = rng.below(n);
+                let b = (a + 1 + rng.below(6)) % n;
+                let pair = (a.min(b), a.max(b));
+                if rng.below(4) == 0 {
+                    held.remove(&pair);
+                    commands += &format!("UNLINK k{a} k{b}\r\n");
+                } else {
+                    let life = 1 + rng.below(100);
+                    let until = held.entry(pair).or_insert(0);
+                    *until = (clock + life).max(*until);
+                    commands += &format!("LINK k{b} k{a} PX {life}\r\n");
+                }
+            }
+            let mut c = Client::new(&servers[i].address).unwrap();
+            c.send(&commands).unwrap();
+            for _ in 0..count {
+                assert!(c.answer().unwrap().starts_with(':'));
+            }
+        }
+        clock += 1 + rng.below(30);
+        for (i, held) in held.iter_mut().enumerate() {
+            servers[i].ask(&format!("ADVANCE {clock}"));
+            held.retain(|_, until| *until > clock);
+        }
+        if rng.below(3) == 0 {
+            let i = rng.below(4) as usize;
+            servers[i].kill();
+            if rng.below(2) == 0 && i < 3 {
+                // Its links expire while it is away, so its forest will differ.
+                clock += 40;
+                for j in (0..3).filter(|&j| j != i) {
+                    servers[j].ask(&format!("ADVANCE {clock}"));
+                    held[j].retain(|_, until| *until > clock);
+                }
+            }
+            if i == 3 {
+                // Forests change while nobody listens. No answer comes in time.
+                clock += 40;
+                for s in &servers[..3] {
+                    let mut c = Client::new(&s.address).unwrap();
+                    c.send(&format!("ADVANCE {clock}\r\n")).unwrap();
+                    wait("the clock", || s.info("clock_ms") == clock.to_string());
+                }
+                held.iter_mut().for_each(|h| h.retain(|_, until| *until > clock));
+            }
+            servers[i] = start(i);
+            settled(&servers);
+            if i < 3 {
+                servers[i].ask(&format!("ADVANCE {clock}"));
+                held[i].retain(|_, until| *until > clock);
+            }
+        }
+        settled(&servers);
+
+        // The islands of the union, by search.
+        let mut near: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &(a, b) in held.iter().flat_map(HashMap::keys) {
+            near.entry(a).or_default().push(b);
+            near.entry(b).or_default().push(a);
+        }
+        let mut c = Client::new(&address).unwrap();
+        let mut seen = HashSet::new();
+        for v in 0..n {
+            let row = c.ask(&format!("ISLAND k{v}")).unwrap();
+            if !near.contains_key(&v) {
+                assert_eq!(row, "", "round {round}: k{v}");
+                continue;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            let mut island = vec![v];
+            let mut i = 0;
+            while i < island.len() {
+                let next: Vec<u64> =
+                    near[&island[i]].iter().copied().filter(|w| seen.insert(*w)).collect();
+                island.extend(next);
+                i += 1;
+            }
+            assert!(
+                row.contains(&format!("size :{} ", island.len())),
+                "round {round}: k{v}: {row}"
+            );
+            for w in &island {
+                assert_eq!(c.ask(&format!("ISLAND k{w}")).unwrap(), row, "round {round}");
+            }
+        }
+        last = last.max(seen.len());
+        // It holds only forests, not every link.
+        let all: HashSet<_> = held.iter().flat_map(HashMap::keys).collect();
+        assert!(servers[3].info("links").parse::<usize>().unwrap() <= all.len());
+    }
+    assert!(last > 60);
+    assert!(servers[0].ask("ISLAND k1").starts_with("-ERR"));
+    assert!(servers[3].ask("LINK a b").starts_with("-ERR"));
+    drop(servers);
+    for (dir, _) in places {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Islands in the coordinator keep their identifiers and nobody sees a split when
+/// a shard mends a break by itself, renews links or comes back.
+#[test]
+fn the_coordinator_hears_only_what_matters() {
+    let [(dir_c, c), (dir_s, s)] = places("quiet");
+    let coordinator = Server::start(&dir_c, &c, &["--shards", "1", "--manual-clock"]);
+    let flags = ["--coordinator", &c, "--shard", "0", "--manual-clock"];
+    let mut shard = Server::start(&dir_s, &s, &flags);
+    let done = |shard: &Server| {
+        wait("the shard to report", || {
+            shard.info("coordinator_connected") == "1" && shard.info("coordinator_behind") == "0"
+        });
+    };
+    done(&shard);
+    for i in 0..100 {
+        assert_eq!(
+            shard.ask(&format!("LINK k{i} k{} EX 60", (i + 1) % 100)),
+            if i < 99 { ":1" } else { ":0" }
+        );
+    }
+    let row = coordinator.ask("ISLAND k5");
+    let (position, changes) = (coordinator.info("position"), coordinator.info("changes"));
+    for i in 0..100 {
+        shard.ask(&format!("LINK k{i} k{} EX 90", (i + 1) % 100));
+    }
+    assert_eq!(coordinator.info("position"), position, "renewals stay in the shard");
+    // One link of the ring goes, and the spare takes its place.
+    assert_eq!(shard.ask("UNLINK k40 k41"), ":0");
+    assert_eq!(coordinator.ask("PATH k40 k41 1000").split(' ').count(), 100);
+    shard.kill();
+    shard = Server::start(&dir_s, &s, &flags);
+    done(&shard);
+    assert_eq!((coordinator.ask("ISLAND k5"), coordinator.info("changes")), (row, changes));
+    let (mut to, mut from) = (Client::new(&s).unwrap(), Client::new(&c).unwrap());
+    for i in 0..300 {
+        // What a shard has confirmed is known here.
+        to.ask(&format!("LINK x{i} y{i}")).unwrap();
+        assert_eq!(from.ask(&format!("CONNECTED x{i} y{i}")).unwrap(), ":1");
+    }
+    assert_eq!(shard.ask("UNLINK k70 k71"), ":1");
+    assert_eq!(coordinator.ask("CONNECTED k40 k41"), ":0");
+    drop((shard, coordinator));
+    for dir in [dir_c, dir_s] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn links_of_a_shard_expire_in_the_coordinator() {
+    let [(dir_c, c), (dir_s, s)] = places("expire");
+    let coordinator = Server::start(&dir_c, &c, &["--shards", "1"]);
+    let shard = Server::start(&dir_s, &s, &["--coordinator", &c, "--shard", "0"]);
+    wait("the shard", || shard.info("coordinator_connected") == "1");
+    assert_eq!(shard.ask("LINK a b PX 150"), ":1");
+    assert_eq!(coordinator.ask("CONNECTED a b"), ":1");
+    wait("the link to expire", || coordinator.ask("CONNECTED a b") == ":0");
+    // Without its coordinator, a shard renews but confirms nothing new.
+    assert_eq!(shard.ask("LINK a c EX 60"), ":1");
+    drop(coordinator);
+    assert_eq!(shard.ask("LINK a c EX 90"), ":0");
+    assert!(Client::new(&s).unwrap().ask("LINK a d EX 60").is_err());
+    drop(shard);
+    for dir in [dir_c, dir_s] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// While tens of thousands of links expire at the same moment, others get their
+/// answers, links can still be renewed, and a follower ends up the same.
+#[test]
+fn a_mass_expiry_lets_others_in() {
+    let [(dir_a, a), (dir_b, b)] = places("mass");
+    let leader = Server::start(&dir_a, &a, &["--counters", "flagged", "--sync", "everysec"]);
+    let follower = Server::start(&dir_b, &b, &["--follow", &a, "--sync", "everysec"]);
+    let mut c = Client::new(&a).unwrap();
+    let side = 150;
+    let begin = Instant::now();
+    let mut count = 0;
+    let mut commands = String::new();
+    for x in 0..side {
+        for y in 0..side {
+            for (p, q) in [(x + 1, y), (x, y + 1), (x + 1, y + 1)] {
+                if p < side && q < side {
+                    let left = 4000u64.saturating_sub(begin.elapsed().as_millis() as u64).max(1);
+                    commands += &format!("LINK {x}:{y} {p}:{q} PX {left}\r\n");
+                    count += 1;
+                    if count % 500 == 0 {
+                        c.send(&std::mem::take(&mut commands)).unwrap();
+                        (0..500).for_each(|_| drop(c.answer().unwrap()));
+                    }
+                }
+            }
+        }
+    }
+    c.send(&commands).unwrap();
+    (0..count % 500).for_each(|_| drop(c.answer().unwrap()));
+    assert_eq!(c.ask("LINK safe sound").unwrap(), ":1");
+    let mut slowest = Duration::ZERO;
+    let mut answers = 0;
+    while leader.info("links") != "1" {
+        for _ in 0..50 {
+            let t = Instant::now();
+            assert_eq!(c.ask("CONNECTED safe sound").unwrap(), ":1");
+            slowest = slowest.max(t.elapsed());
+            answers += 1;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(20));
+    }
+    println!("{count} links went; {answers} answers meanwhile, the slowest took {slowest:?}");
+    level_running(&leader, &follower);
+    wait("the follower", || follower.info("links") == "1");
+    assert_eq!((follower.info("things"), follower.info("islands")), ("2".into(), "1".into()));
+    assert_eq!(follower.info("changes"), leader.info("changes"));
+    drop((leader, follower));
+    for dir in [dir_a, dir_b] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A shard and a coordinator are both replaced by their followers.
+#[test]
+fn shards_and_coordinators_fail_over() {
+    let [(dir_c, c), (dir_d, d), (dir_s, s), (dir_t, t)] = places("both");
+    let coordinator = Server::start(&dir_c, &c, &["--shards", "1", "--counters", "flagged"]);
+    let spare = Server::start(&dir_d, &d, &["--shards", "1", "--follow", &c]);
+    let flags = ["--coordinator", &c, "--shard", "0"];
+    let shard = Server::start(&dir_s, &s, &flags);
+    let twin = Server::start(&dir_t, &t, &[&flags[..], &["--follow", &s]].concat());
+    wait("the shard", || shard.info("coordinator_connected") == "1");
+    for i in 0..50 {
+        assert_eq!(shard.ask(&format!("LINK k{i} k{} EX 90", i + 1)), ":1");
+    }
+    coordinator.ask("ADD k7 flagged 3");
+    let row = coordinator.ask("ISLAND k0");
+    assert!(row.contains("size :51 flagged :3"), "{row}");
+    level_running(&coordinator, &spare);
+    level_running(&shard, &twin);
+
+    drop(shard);
+    assert_eq!(twin.ask("PROMOTE"), ":2");
+    wait("the new shard", || twin.info("coordinator_connected") == "1");
+    assert_eq!(twin.ask("UNLINK k30 k31"), ":1");
+    assert_eq!(coordinator.ask("CONNECTED k0 k50"), ":0");
+    assert_eq!(coordinator.info("links"), "49");
+    level_running(&coordinator, &spare);
+
+    drop(coordinator);
+    assert_eq!(spare.ask("PROMOTE"), ":2");
+    assert_eq!(twin.ask(&format!("COORDINATOR {d}")), "+OK");
+    wait("the new coordinator", || spare.info("shards_complete") == "1");
+    assert_eq!(twin.ask("LINK k30 k31"), ":1");
+    assert_eq!(spare.ask("ISLAND k50"), spare.ask("ISLAND k0"));
+    assert!(spare.ask("ISLAND k0").contains("size :51 flagged :3"));
+    drop((spare, twin));
+    for dir in [dir_c, dir_d, dir_s, dir_t] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

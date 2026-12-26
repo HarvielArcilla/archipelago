@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 572" role="img" aria-label="Archipelago is up to 6 times better and up to 4.4 times worse than the best other system">
+<title>Archipelago is up to 6 times better and up to 4.4 times worse than the best other system</title>
+<style>
+svg { --bg: #ffffff; --ink: #191919; --soft: #666666; --line: #c9c9c9; --box: #f5f5f5;
+  --blue: #257de0; --orange: #f47230; --aqua: #00b894; }
+@media (prefers-color-scheme: dark) { svg { --bg: #191919; --ink: #efefef; --soft: #9c9c9c;
+  --line: #4a4a4a; --box: #242424; --blue: #338ced; --orange: #e76624; --aqua: #00a888; } }
+text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans", sans-serif; fill: var(--ink); }
+.b { font-weight: 600; } .s { fill: var(--soft); font-size: 14px; } .m { text-anchor: middle; } .e { text-anchor: end; }
+</style>
+<rect width="640" height="572" rx="10" fill="var(--bg)"/>
+<text x="20" y="32" class="b">Where Archipelago wins and where it loses</text>
+<text x="20" y="54" class="s">Against the best other system in each task, one client, one 2-core machine</text>
+<line x1="350" y1="80" x2="350" y2="504" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
+<text x="350" y="524" class="s m">4x</text>
+<line x1="398" y1="80" x2="398" y2="504" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
+<text x="398" y="524" class="s m">2x</text>
+<line x1="494" y1="80" x2="494" y2="504" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
+<text x="494" y="524" class="s m">2x</text>
+<line x1="542" y1="80" x2="542" y2="504" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
+<text x="542" y="524" class="s m">4x</text>
+<text x="20" y="97" class="">Steps between two people</text>
+<text x="20" y="114" class="s">best other: FalkorDB</text>
+<rect x="446.0" y="86" width="123.6" height="20" rx="4.0" fill="var(--blue)"/>
+<rect x="446" y="86" width="6" height="20" fill="var(--blue)"/>
+<text x="576.6" y="101" class="">6.0x</text>
+<text x="20" y="139" class="">First answer after a site goes dark</text>
+<text x="20" y="156" class="s">best other: Redis</text>
+<rect x="446.0" y="128" width="106.8" height="20" rx="4.0" fill="var(--blue)"/>
+<rect x="446" y="128" width="6" height="20" fill="var(--blue)"/>
+<text x="559.8" y="143" class="">4.7x</text>
+<text x="20" y="181" class="">Ask about a group of 50,000</text>
+<text x="20" y="198" class="s">best other: PostgreSQL, labels</text>
+<rect x="446.0" y="170" width="52.9" height="20" rx="4.0" fill="var(--blue)"/>
+<rect x="446" y="170" width="6" height="20" fill="var(--blue)"/>
+<text x="505.9" y="185" class="">2.1x</text>
+<text x="20" y="223" class="">Is there a link between these two?</text>
+<text x="20" y="240" class="s">best other: Redis</text>
+<rect x="446.0" y="212" width="11.0" height="20" rx="4.0" fill="var(--blue)"/>
+<rect x="446" y="212" width="6" height="20" fill="var(--blue)"/>
+<text x="464.0" y="227" class="">1.2x</text>
+<text x="20" y="265" class="">New link, safely on disk</text>
+<text x="20" y="282" class="s">best other: PostgreSQL</text>
+<rect x="446.0" y="254" width="7.2" height="20" rx="3.6" fill="var(--blue)"/>
+<text x="460.2" y="269" class="">1.1x</text>
+<text x="20" y="307" class="">List 20 direct links</text>
+<text x="20" y="324" class="s">best other: Redis</text>
+<rect x="443.2" y="296" width="2.8" height="20" rx="1.4" fill="var(--orange)"/>
+<text x="436.2" y="311" class="e">1.0x</text>
+<text x="20" y="349" class="">Small groups, inside one program</text>
+<text x="20" y="366" class="s">best other: labels by number</text>
+<rect x="427.9" y="338" width="18.1" height="20" rx="4.0" fill="var(--orange)"/>
+<rect x="440" y="338" width="6" height="20" fill="var(--orange)"/>
+<text x="420.9" y="353" class="e">1.3x</text>
+<text x="20" y="391" class="">Load 500,000 links</text>
+<text x="20" y="408" class="s">best other: PostgreSQL</text>
+<rect x="407.2" y="380" width="38.8" height="20" rx="4.0" fill="var(--orange)"/>
+<rect x="440" y="380" width="6" height="20" fill="var(--orange)"/>
+<text x="400.2" y="395" class="e">1.7x</text>
+<text x="20" y="433" class="">Links of links</text>
+<text x="20" y="450" class="s">best other: PostgreSQL</text>
+<rect x="356.2" y="422" width="89.8" height="20" rx="4.0" fill="var(--orange)"/>
+<rect x="440" y="422" width="6" height="20" fill="var(--orange)"/>
+<text x="349.2" y="437" class="e">3.7x</text>
+<text x="20" y="475" class="">Memory for 500,000 links</text>
+<text x="20" y="492" class="s">best other: Redis</text>
+<rect x="343.8" y="464" width="102.2" height="20" rx="4.0" fill="var(--orange)"/>
+<rect x="440" y="464" width="6" height="20" fill="var(--orange)"/>
+<text x="336.8" y="479" class="e">4.4x</text>
+<line x1="446" y1="76" x2="446" y2="508" stroke="var(--soft)" stroke-width="1.5" stroke-linecap="round"/>
+<text x="446" y="524" class="s m">same</text>
+<rect x="20" y="541" width="12" height="12" rx="2" fill="var(--blue)"/>
+<text x="40" y="552" class="s">Archipelago is this many times better</text>
+<rect x="330" y="541" width="12" height="12" rx="2" fill="var(--orange)"/>
+<text x="350" y="552" class="s">this many times worse</text>
+
+</svg>

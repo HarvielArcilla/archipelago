@@ -331,6 +331,11 @@ impl<T: Total, P: Table> Tours<T, P> {
 
     // ----------------------------------------------------------- queries
 
+    /// Every block is below this.
+    pub fn block_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub fn holds(&self, e: Entry) -> bool {
         self.place.get(e) != NIL
     }

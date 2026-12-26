@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 418" role="img" aria-label="Links that expire together are removed in four steps">
+<title>Links that expire together are removed in four steps</title>
+<style>
+svg { --bg: #ffffff; --ink: #191919; --soft: #666666; --line: #c9c9c9; --box: #f5f5f5;
+  --blue: #257de0; --orange: #f47230; --aqua: #00b894; }
+@media (prefers-color-scheme: dark) { svg { --bg: #191919; --ink: #efefef; --soft: #9c9c9c;
+  --line: #4a4a4a; --box: #242424; --blue: #338ced; --orange: #e76624; --aqua: #00a888; } }
+text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans", sans-serif; fill: var(--ink); }
+.b { font-weight: 600; } .s { fill: var(--soft); font-size: 14px; } .m { text-anchor: middle; } .e { text-anchor: end; }
+</style>
+<rect width="640" height="418" rx="10" fill="var(--bg)"/>
+<text x="26" y="34" class="b">1. Three links are due</text>
+<line x1="66" y1="66" x2="118" y2="66" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="118" y1="66" x2="170" y2="66" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
+<line x1="170" y1="66" x2="222" y2="66" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
+<line x1="66" y1="66" x2="66" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="118" y1="66" x2="118" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="170" y1="66" x2="170" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="222" y1="66" x2="222" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="66" y1="128" x2="118" y2="128" stroke="var(--orange)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<line x1="118" y1="128" x2="170" y2="128" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<line x1="170" y1="128" x2="222" y2="128" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<circle cx="66" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="118" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="170" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="222" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="66" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="118" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="170" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="222" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<text x="26" y="170" class="s">Orange links run out together.</text>
+<text x="338" y="34" class="b">2. Spares go first</text>
+<line x1="378" y1="66" x2="430" y2="66" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="430" y1="66" x2="482" y2="66" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
+<line x1="482" y1="66" x2="534" y2="66" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
+<line x1="378" y1="66" x2="378" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="430" y1="66" x2="430" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="482" y1="66" x2="482" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="534" y1="66" x2="534" y2="128" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="430" y1="128" x2="482" y2="128" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<line x1="482" y1="128" x2="534" y2="128" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<circle cx="378" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="430" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="482" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="534" cy="66" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="378" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="430" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="482" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="534" cy="128" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<text x="338" y="170" class="s">No island can change by that.</text>
+<text x="26" y="210" class="b">3. Then the trees are cut</text>
+<polygon points="66,242 118,242 118,304 66,304" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<polygon points="170,242 170,304" fill="var(--orange)" stroke="var(--orange)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<polygon points="222,242 222,304" fill="var(--orange)" stroke="var(--orange)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<line x1="66" y1="242" x2="118" y2="242" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="66" y1="242" x2="66" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="118" y1="242" x2="118" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="170" y1="242" x2="170" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="222" y1="242" x2="222" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="118" y1="304" x2="170" y2="304" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<line x1="170" y1="304" x2="222" y2="304" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<circle cx="66" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="118" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="170" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="222" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="66" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="118" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="170" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="222" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<text x="26" y="346" class="s">Three pieces are left.</text>
+<text x="338" y="210" class="b">4. The smallest look for a way out</text>
+<polygon points="378,242 534,242 534,304 378,304" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
+<line x1="378" y1="242" x2="430" y2="242" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="378" y1="242" x2="378" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="430" y1="242" x2="430" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="482" y1="242" x2="482" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="534" y1="242" x2="534" y2="304" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<line x1="430" y1="304" x2="482" y2="304" stroke="var(--aqua)" stroke-width="4" stroke-linecap="round"/>
+<line x1="482" y1="304" x2="534" y2="304" stroke="var(--aqua)" stroke-width="4" stroke-linecap="round"/>
+<circle cx="378" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="430" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="482" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="534" cy="242" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="378" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="430" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="482" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<circle cx="534" cy="304" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
+<text x="338" y="346" class="s">The largest never has to.</text>
+<line x1="30" y1="392" x2="62" y2="392" stroke="var(--soft)" stroke-width="4" stroke-linecap="round"/>
+<text x="72" y="397" class="s">holds an island together</text>
+<line x1="262" y1="392" x2="294" y2="392" stroke="var(--soft)" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+<text x="304" y="397" class="s">spare</text>
+<line x1="372" y1="392" x2="404" y2="392" stroke="var(--aqua)" stroke-width="4" stroke-linecap="round"/>
+<text x="414" y="397" class="s">spare that takes over</text>
+
+</svg>
