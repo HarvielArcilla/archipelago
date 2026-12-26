@@ -1,0 +1,401 @@
+//! Simulations of three workloads against Archipelago and other databases.
+//! `run.sh` starts the databases and calls this.
+mod labels;
+mod stores;
+mod world;
+
+use std::time::{Duration, Instant};
+use stores::*;
+use world::{Call, World, FOREVER};
+
+/// Ends a slow system's run early. What it did finish is still compared.
+const BUDGET: Duration = Duration::from_secs(20);
+
+struct Times(Vec<u64>);
+impl Times {
+    fn us(&mut self, q: f64) -> f64 {
+        self.0.sort_unstable();
+        self.0.get(((self.0.len().max(1) - 1) as f64 * q) as usize).map_or(0.0, |&n| n as f64 / 1e3)
+    }
+    fn mean(&self) -> f64 {
+        self.0.iter().sum::<u64>() as f64 / self.0.len().max(1) as f64 / 1e3
+    }
+}
+
+fn run(store: &mut dyn Store, w: &World, answers: &mut Vec<(i64, i64)>) {
+    store.load(w);
+    let (mut checks, mut writes) = (Times(vec![]), Times(vec![]));
+    let begin = Instant::now();
+    let mut done = 0;
+    for call in &w.calls {
+        let t = Instant::now();
+        let mut answer = None;
+        match *call {
+            Call::Link(a, b, until) => store.link(a, b, until),
+            Call::Unlink(a, b) => store.unlink(a, b),
+            Call::Clock(now) => store.clock(now),
+            Call::Check(v) => answer = Some(store.check(v)),
+        }
+        let ns = t.elapsed().as_nanos() as u64;
+        done += 1;
+        match answer {
+            None => writes.0.push(ns),
+            Some(got) => {
+                let n = checks.0.len();
+                checks.0.push(ns);
+                match answers.get(n) {
+                    Some(want) => assert_eq!(got, *want, "{} is wrong at check {n}", store.name()),
+                    None => answers.push(got),
+                }
+            }
+        }
+        if begin.elapsed() > BUDGET {
+            break;
+        }
+    }
+    let secs = begin.elapsed().as_secs_f64();
+    println!(
+        "| {} | {:.0} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1}% |",
+        store.name(),
+        done as f64 / secs,
+        checks.us(0.5),
+        checks.us(0.99),
+        checks.mean(),
+        writes.mean(),
+        writes.us(0.999),
+        writes.us(1.0),
+        100.0 * done as f64 / w.calls.len() as f64
+    );
+}
+
+fn table(w: &World, stores: Vec<Box<dyn Store>>) {
+    let mut answers = Vec::new();
+    println!("\n### {}\n", w.name);
+    println!(
+        "{} things, {} links at the start, {} calls.\n",
+        w.things,
+        w.start.len(),
+        w.calls.len()
+    );
+    println!("| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |");
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for mut s in stores {
+        run(&mut *s, w, &mut answers);
+    }
+    let mut sizes: Vec<i64> = answers.iter().map(|a| a.0).collect();
+    sizes.sort_unstable();
+    println!(
+        "\nIsland size over {} checks: median {}, mean {:.0}, largest {}.",
+        sizes.len(),
+        sizes[sizes.len() / 2],
+        sizes.iter().sum::<i64>() as f64 / sizes.len() as f64,
+        sizes.last().unwrap()
+    );
+}
+
+/// One main link between two halves fails and returns, at growing sizes.
+fn scaling() {
+    println!("\n### A main link fails and returns\n");
+    println!("Two halves joined by one link. Mean time to remove it and add it back, in us.\n");
+    println!("| Things | Archipelago | Labels |");
+    println!("|---|---|---|");
+    for power in [10, 12, 14, 16, 18, 20] {
+        let n = 1usize << power;
+        let (w, half) = halves(n);
+        let mut row = Vec::new();
+        let stores: [Box<dyn Store>; 2] =
+            [Box::new(InProcess::new("", 512)), Box::new(LabelStore::new(true))];
+        for mut s in stores {
+            s.load(&w);
+            let (t, mut flaps) = (Instant::now(), 0);
+            while t.elapsed() < Duration::from_secs(1) {
+                s.unlink(0, half);
+                assert_eq!(s.check(0), (half as i64, 1));
+                s.link(0, half, FOREVER);
+                assert_eq!(s.check(half), (n as i64, 1));
+                flaps += 1;
+            }
+            row.push(t.elapsed().as_secs_f64() * 1e6 / flaps as f64);
+        }
+        println!("| {n} | {:.1} | {:.1} |", row[0], row[1]);
+    }
+}
+
+/// The same, between servers, at one size.
+fn main_link(mut stores: Vec<Box<dyn Store>>) {
+    let n = 100_000;
+    println!("\n### A main link fails and returns, over the network\n");
+    println!("{n} things in two halves. Mean time for one removal or return, in ms.\n");
+    println!("| System | ms | times measured |\n|---|---|---|");
+    let (w, half) = halves(n);
+    for s in &mut stores {
+        s.load(&w);
+        let (t, mut flaps) = (Instant::now(), 0);
+        while t.elapsed() < Duration::from_secs(5) {
+            s.unlink(0, half);
+            assert_eq!(s.check(0), (half as i64, 1));
+            s.link(0, half, FOREVER);
+            assert_eq!(s.check(half), (n as i64, 1));
+            flaps += 1;
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / (2 * flaps) as f64;
+        println!("| {} | {ms:.3} | {} |", s.name(), 2 * flaps);
+    }
+}
+
+fn halves(n: usize) -> (World, u32) {
+    let mut rng = world::Rng(n as u64);
+    let half = n / 2;
+    let mut start = Vec::new();
+    for h in [0, half] {
+        for i in 1..half {
+            start.push(((h + rng.below(i)) as u32, (h + i) as u32, FOREVER));
+        }
+    }
+    start.push((0, half as u32, FOREVER));
+    let w = World { name: "", things: n, marked: vec![0], start, start_clock: 1, calls: vec![] };
+    (w, half as u32)
+}
+
+/// Many clients at once, each sending calls in groups of 16.
+fn load(address: &str, w: &World) {
+    Server::new(address).load(w);
+    let (clients, group) = (8, 16);
+    let start = Instant::now();
+    let total: usize = std::thread::scope(|s| {
+        let all: Vec<_> = (0..clients)
+            .map(|c| {
+                s.spawn(move || {
+                    let mut net = Resp::connect(address);
+                    let mut n = 0;
+                    let mine = w.calls.iter().enumerate().filter(|(i, _)| i / group % clients == c);
+                    for (_, call) in mine {
+                        let key = |v: u32| format!("thing:{v}");
+                        match *call {
+                            Call::Link(a, b, _) => {
+                                net.queue(&["LINK", &key(a), &key(b), "EX", "7776000"])
+                            }
+                            Call::Unlink(a, b) => net.queue(&["UNLINK", &key(a), &key(b)]),
+                            Call::Check(v) => net.queue(&["ISLAND", &key(v)]),
+                            Call::Clock(_) => continue,
+                        }
+                        n += 1;
+                        if n % group == 0 {
+                            net.flush();
+                        }
+                    }
+                    net.flush();
+                    n
+                })
+            })
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    println!("| {} | {:.0} |", w.name, total as f64 / start.elapsed().as_secs_f64());
+}
+
+/// What one public Wi-Fi address does to the fraud world, with and without a
+/// hub limit.
+fn hubs() {
+    use archipelago::{Archipelago, Options};
+    println!("\n### One public Wi-Fi address\n");
+    println!("The fraud world, plus one address used by 5,000 random accounts.\n");
+    println!("| Hub limit | largest island | islands |");
+    println!("|---|---|---|");
+    let w = world::fraud(100_000, 0);
+    for hub_limit in [None, Some(200)] {
+        let mut db = Archipelago::in_memory(Options { hub_limit, ..Options::default() }).unwrap();
+        let key = |v: u32| format!("thing:{v}");
+        w.start.iter().for_each(|&(a, b, _)| drop(db.link(&key(a), &key(b)).unwrap()));
+        let mut rng = world::Rng(5);
+        for _ in 0..5000 {
+            db.link(&key(rng.below(100_000) as u32), "wifi:airport").unwrap();
+        }
+        let largest = (0..100_000).map(|v| db.island(&key(v)).unwrap().size).max().unwrap();
+        let limit = hub_limit.map_or("none".into(), |l| l.to_string());
+        println!("| {limit} | {largest} | {} |", db.island_count());
+    }
+}
+
+/// A running server that is stopped and deleted when dropped.
+struct Running {
+    process: std::process::Child,
+    dir: String,
+    address: String,
+}
+impl Running {
+    fn new(port: u16, flags: &[&str]) -> Self {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (dir, address) = (format!("{}/f{port}", env("DIR")), format!("127.0.0.1:{port}"));
+        let process = std::process::Command::new(env("SERVER"))
+            .args(["--dir", &dir, "--listen", &address])
+            .args(flags)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        while std::net::TcpStream::connect(&address).is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Running { process, dir, address }
+    }
+    fn info(&self, field: &str) -> u64 {
+        use std::io::{Read, Write};
+        let mut net = std::net::TcpStream::connect(&self.address).unwrap();
+        net.write_all(b"INFO\r\n").unwrap();
+        net.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut info = String::new();
+        net.read_to_string(&mut info).unwrap();
+        let found = info.lines().find_map(|l| l.strip_prefix(field)?.strip_prefix(':'));
+        found.and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+    /// Waits until this server has what `leader` had when asked.
+    fn catch_up(&self, leader: &Running) {
+        let goal = leader.info("position");
+        while self.info("position") < goal || self.info("connected") == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What followers cost, and how far behind they are.
+fn followers() {
+    println!("\n### Followers\n\nAll servers and clients share the same 2 cores.\n");
+    println!("Calls per second, 8 clients, 16 calls at a time, saving every second:\n");
+    println!("| World | calls/s |\n|---|---|");
+    let every = ["--counters", "marked", "--sync", "everysec"];
+    for mut w in worlds() {
+        let name = w.name;
+        for n in 0..3 {
+            let leader = Running::new(7501, &every);
+            let flags = ["--follow", &leader.address, "--sync", "everysec"];
+            let all: Vec<_> = (0..n).map(|i| Running::new(7502 + i, &flags)).collect();
+            all.iter().for_each(|f| f.catch_up(&leader));
+            w.name = Box::leak(format!("{name}, {n} followers").into_boxed_str());
+            load(&leader.address, &w);
+            let start = Instant::now();
+            all.iter().for_each(|f| f.catch_up(&leader));
+            if n > 0 {
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                println!("| ... until they had everything | {ms:.0} ms |");
+            }
+        }
+    }
+
+    println!("\nOne client that adds new links, one at a time, saving every change, in us:\n");
+    println!("| Setup | p50 | p99 | visible on a follower, p50 | p99 |\n|---|---|---|---|---|");
+    for (name, confirm, n) in
+        [("no follower", "0", 0), ("1 follower", "0", 1), ("1 follower, --confirm 1", "1", 1)]
+    {
+        let leader = Running::new(7501, &["--confirm", confirm]);
+        let flags = ["--follow", &leader.address];
+        let all: Vec<_> = (0..n).map(|i| Running::new(7502 + i, &flags)).collect();
+        all.iter().for_each(|f| f.catch_up(&leader));
+        while leader.info("followers") < n as u64 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut net = Resp::connect(&leader.address);
+        let mut other = all.first().map(|f| Resp::connect(&f.address));
+        let (mut own, mut seen) = (Vec::new(), Vec::new());
+        for i in 0..5000 {
+            let (a, b) = (format!("a{i}"), format!("b{i}"));
+            let start = Instant::now();
+            net.ask(&["LINK", &a, &b]);
+            own.push(start.elapsed().as_secs_f64() * 1e6);
+            if let Some(other) = &mut other {
+                while !matches!(other.ask(&["LINKED", &a, &b]), Reply::Int(1)) {}
+                seen.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let at = |v: &mut Vec<f64>, q: f64| {
+            v.sort_by(f64::total_cmp);
+            v.get((v.len() as f64 * q) as usize).map_or("".into(), |x| format!("{x:.0}"))
+        };
+        let (a, b) = (at(&mut own, 0.5), at(&mut own, 0.99));
+        println!("| {name} | {a} | {b} | {} | {} |", at(&mut seen, 0.5), at(&mut seen, 0.99));
+    }
+
+    let (w, _) = halves(1 << 20);
+    let leader = Running::new(7501, &every);
+    Server::new(&leader.address).load(&w);
+    let start = Instant::now();
+    let follower = Running::new(7502, &["--follow", &leader.address, "--sync", "everysec"]);
+    follower.catch_up(&leader);
+    let log = start.elapsed().as_secs_f64();
+    drop(follower);
+    Resp::connect(&leader.address).ask(&["COMPACT"]);
+    let start = Instant::now();
+    let follower = Running::new(7502, &["--follow", &leader.address, "--sync", "everysec"]);
+    follower.catch_up(&leader);
+    let copy = start.elapsed().as_secs_f64();
+    println!("\nA new follower of {} things is ready after {copy:.1} s from a", w.things);
+    println!("snapshot, or {log:.1} s if the leader has not compacted its log.");
+}
+
+fn worlds() -> [World; 3] {
+    [world::fraud(100_000, 40_000), world::fleet(50_000, 200_000), world::outage(200_000, 200_000)]
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    match mode.as_str() {
+        "databases" => {
+            // One Archipelago server per world, because it cannot be emptied.
+            for (w, address) in worlds().iter().zip(env("ARCHIPELAGO").split(',')) {
+                let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(address))];
+                // The others are left out if they are not installed.
+                if let Ok(at) = std::env::var("REDIS") {
+                    stores.push(Box::new(Redis::new(&at)));
+                }
+                if let Ok(at) = std::env::var("FALKOR") {
+                    stores.push(Box::new(Falkor::new(&at)));
+                }
+                if let Ok(at) = std::env::var("POSTGRES") {
+                    stores.push(Box::new(PostgresLabels::new(&at)));
+                    stores.push(Box::new(Postgres::new(&at)));
+                }
+                table(w, stores);
+            }
+        }
+        "main-link" => {
+            let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(&env("ARCHIPELAGO")))];
+            if let Ok(at) = std::env::var("POSTGRES") {
+                stores.push(Box::new(PostgresLabels::new(&at)));
+            }
+            main_link(stores);
+        }
+        "algorithms" => {
+            for w in &worlds() {
+                table(
+                    w,
+                    vec![
+                        Box::new(InProcess::new("Archipelago, in process", 512)),
+                        Box::new(InProcess::new("... without the short look", 0)),
+                        Box::new(LabelStore::new(true)),
+                        Box::new(LabelStore::new(false)),
+                    ],
+                );
+            }
+            scaling();
+            hubs();
+        }
+        "load" => {
+            println!(
+                "\n### Many clients\n\n8 clients on the same 2-core machine, 16 calls at a time.\n"
+            );
+            println!("| World | calls/s |\n|---|---|");
+            for (w, address) in worlds().iter().zip(env("ARCHIPELAGO").split(',')) {
+                load(address, w);
+            }
+        }
+        "followers" => followers(),
+        _ => panic!("use: algorithms, load, followers, databases or main-link"),
+    }
+}

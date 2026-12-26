@@ -1,0 +1,157 @@
+
+### Fraud rings
+
+400000 things, 304203 links at the start, 164000 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago, in process | 1465633 | 0.3 | 0.7 | 0.3 | 0.7 | 13.1 | 143.4 | 100.0% |
+| ... without the short look | 1393074 | 0.3 | 0.7 | 0.3 | 0.7 | 19.0 | 214.7 | 100.0% |
+| Labels, by name | 1173393 | 0.4 | 0.8 | 0.4 | 0.9 | 16.5 | 188.6 | 100.0% |
+| Labels, by number | 3213876 | 0.2 | 0.6 | 0.2 | 0.2 | 10.4 | 36.4 | 100.0% |
+
+Island size over 40000 checks: median 9, mean 210, largest 725.
+
+### Device fleet
+
+50000 things, 160556 links at the start, 1294445 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago, in process | 1792203 | 0.4 | 1.0 | 0.5 | 0.5 | 29.3 | 411.0 | 100.0% |
+| ... without the short look | 1516129 | 0.5 | 1.0 | 0.5 | 0.6 | 31.8 | 9995.7 | 100.0% |
+| Labels, by name | 1422660 | 0.4 | 1.0 | 0.5 | 0.6 | 29.6 | 944.9 | 100.0% |
+| Labels, by number | 3824292 | 0.2 | 0.4 | 0.2 | 0.2 | 18.6 | 608.4 | 100.0% |
+
+Island size over 58557 checks: median 49598, mean 48978, largest 49598.
+
+### Storm outage
+
+200000 things, 200980 links at the start, 209998 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago, in process | 1139479 | 0.6 | 1.1 | 0.6 | 3.7 | 43.5 | 93.8 | 100.0% |
+| ... without the short look | 492531 | 0.7 | 1.3 | 0.7 | 26.3 | 2661.3 | 8218.6 | 100.0% |
+| Labels, by name | 300842 | 0.7 | 1.3 | 0.8 | 52.5 | 1194.0 | 1582.0 | 100.0% |
+| Labels, by number | 445216 | 0.2 | 0.4 | 0.2 | 41.9 | 970.4 | 1275.0 | 100.0% |
+
+Island size over 200000 checks: median 9991, mean 9962, largest 10000.
+
+### A main link fails and returns
+
+Two halves joined by one link. Mean time to remove it and add it back, in us.
+
+| Things | Archipelago | Labels |
+|---|---|---|
+| 1024 | 3.4 | 114.1 |
+| 4096 | 3.7 | 437.6 |
+| 16384 | 3.7 | 1798.3 |
+| 65536 | 4.0 | 9858.5 |
+| 262144 | 4.3 | 85933.1 |
+| 1048576 | 5.2 | 428827.2 |
+
+### One public Wi-Fi address
+
+The fraud world, plus one address used by 5,000 random accounts.
+
+| Hub limit | largest island | islands |
+|---|---|---|
+| none | 59384 | 25823 |
+| 200 | 725 | 30032 |
+
+### Many clients
+
+8 clients on the same 2-core machine, 16 calls at a time.
+
+| World | calls/s |
+|---|---|
+| Fraud rings | 776294 |
+| Device fleet | 906154 |
+| Storm outage | 531193 |
+
+### Followers
+
+All servers and clients share the same 2 cores.
+
+Calls per second, 8 clients, 16 calls at a time, saving every second:
+
+| World | calls/s |
+|---|---|
+| Fraud rings, 0 followers | 761103 |
+| Fraud rings, 1 followers | 781533 |
+| ... until they had everything | 5 ms |
+| Fraud rings, 2 followers | 702173 |
+| ... until they had everything | 11 ms |
+| Device fleet, 0 followers | 1067933 |
+| Device fleet, 1 followers | 1068498 |
+| ... until they had everything | 0 ms |
+| Device fleet, 2 followers | 875625 |
+| ... until they had everything | 1 ms |
+| Storm outage, 0 followers | 625021 |
+| Storm outage, 1 followers | 629682 |
+| ... until they had everything | 10 ms |
+| Storm outage, 2 followers | 539473 |
+| ... until they had everything | 9 ms |
+
+One client that adds new links, one at a time, saving every change, in us:
+
+| Setup | p50 | p99 | visible on a follower, p50 | p99 |
+|---|---|---|---|---|
+| no follower | 147 | 851 |  |  |
+| 1 follower | 153 | 540 | 188 | 648 |
+| 1 follower, --confirm 1 | 182 | 870 | 218 | 914 |
+
+A new follower of 1048576 things is ready after 0.9 s from a
+snapshot, or 1.7 s if the leader has not compacted its log.
+
+### Fraud rings
+
+400000 things, 304203 links at the start, 164000 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago server | 28467 | 32.1 | 83.0 | 35.2 | 34.9 | 305.3 | 2221.0 | 100.0% |
+| Redis | 4123 | 102.2 | 4101.2 | 810.8 | 59.0 | 617.7 | 3627.9 | 50.3% |
+| FalkorDB (graph) | 304 | 1449.3 | 58343.6 | 13416.6 | 25.0 | 1722.3 | 31133.2 | 3.7% |
+| PostgreSQL with labels | 12459 | 56.9 | 153.4 | 63.3 | 85.5 | 1677.6 | 4155.3 | 100.0% |
+| PostgreSQL | 3485 | 144.0 | 4490.1 | 879.9 | 95.5 | 1245.5 | 4083.5 | 42.5% |
+
+Island size over 40000 checks: median 9, mean 210, largest 725.
+
+### Device fleet
+
+50000 things, 160556 links at the start, 1294445 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago server | 29613 | 31.9 | 76.5 | 34.8 | 33.6 | 313.9 | 2899.5 | 45.8% |
+| Redis | 93 | 233858.0 | 387878.6 | 247194.0 | 59.7 | 616.6 | 2594.3 | 0.1% |
+| FalkorDB (graph) | 806 | 25256.1 | 43691.3 | 26589.0 | 0.7 | 16.1 | 75.5 | 1.2% |
+| PostgreSQL with labels | 12353 | 59.1 | 204.5 | 66.6 | 81.5 | 787.4 | 6051.8 | 19.1% |
+| PostgreSQL | 75 | 314601.2 | 374356.9 | 313720.8 | 95.5 | 488.7 | 1650.1 | 0.1% |
+
+Island size over 26557 checks: median 49598, mean 49127, largest 49598.
+
+### Storm outage
+
+200000 things, 200980 links at the start, 209998 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago server | 29672 | 30.9 | 67.2 | 33.3 | 39.2 | 184.6 | 704.9 | 100.0% |
+| Redis | 30 | 33652.1 | 57628.0 | 35411.8 | 185.0 | 242.9 | 1119.8 | 0.3% |
+| FalkorDB (graph) | 34 | 29205.5 | 54833.6 | 30471.5 | 2818.6 | 19861.7 | 22322.8 | 0.3% |
+| PostgreSQL with labels | 5438 | 81.1 | 316.3 | 92.8 | 2002.4 | 52895.3 | 76528.6 | 51.8% |
+| PostgreSQL | 20 | 49511.5 | 83480.6 | 52815.8 | 423.5 | 581.5 | 624.7 | 0.2% |
+
+Island size over 200000 checks: median 9991, mean 9962, largest 10000.
+
+### A main link fails and returns, over the network
+
+100000 things in two halves. Mean time for one removal or return, in ms.
+
+| System | ms | times measured |
+|---|---|---|
+| Archipelago server | 0.076 | 66118 |
+| PostgreSQL with labels | 4149.201 | 2 |
