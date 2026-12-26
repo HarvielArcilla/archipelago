@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const MAGIC: &[u8; 8] = b"ARCHIP04";
+const MAGIC: &[u8; 8] = b"ARCHIP05";
 
 /// One change to the engine, in terms of vertex numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -413,6 +413,11 @@ impl<T: Total, P: Table> Tours<T, P> {
         }
     }
 
+    /// Whether anything under `root` has `mark`.
+    pub fn has_mark(&self, root: Block, mark: u8) -> bool {
+        self.nodes[root as usize].any & mark != 0
+    }
+
     /// Some entry under `root` that has `mark`.
     pub fn find_mark(&self, root: Block, mark: u8) -> Option<Entry> {
         let mut b = root;
@@ -856,6 +861,45 @@ impl<T: Total, P: Table> Tours<T, P> {
         }
         self.place.set(a, NIL);
         self.place.set(b, NIL);
+    }
+
+    /// Removes all edges under `root` for which `dead` is true, by reading the
+    /// whole walk once. Lean: shed_are_tours.
+    pub fn cut_many(&mut self, root: Block, dead: impl Fn(u32) -> bool) {
+        let mut walk = Vec::with_capacity(3 * self.size(root) as usize);
+        self.take_apart(root, &mut walk);
+        // The parts of the walk whose first arc has been read but not the second:
+        // where each starts in `open`, and its edge.
+        let mut open: Vec<u32> = Vec::new();
+        let mut starts: Vec<(usize, u32)> = Vec::new();
+        for slot in walk {
+            let edge = (slot & !ARC & !MARK) >> 1;
+            if slot & ARC == 0 || !dead(edge) {
+                open.push(slot);
+                continue;
+            }
+            self.place.set(slot & !MARK, NIL);
+            match starts.last() {
+                Some(&(start, first)) if first == edge => {
+                    starts.pop();
+                    self.build(&open[start..]);
+                    open.truncate(start);
+                }
+                _ => starts.push((open.len(), edge)),
+            }
+        }
+        self.build(&open);
+    }
+
+    /// Frees every block under `b` and adds its slots to `walk`.
+    fn take_apart(&mut self, b: Block, walk: &mut Vec<u32>) {
+        if self.nodes[b as usize].height == 0 {
+            walk.extend(self.slots(b));
+        } else {
+            let (kids, n) = self.load(b);
+            kids[..n].iter().for_each(|k| self.take_apart(k & (MAX_ID - 1), walk));
+        }
+        self.free_block(b);
     }
 
     /// Removes arc `e`, the first entry under `root`. Returns the new root.

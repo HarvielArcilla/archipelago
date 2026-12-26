@@ -1,0 +1,111 @@
+//! Timers in a hierarchical wheel, after Varghese and Lauck, "Hashed and
+//! hierarchical timing wheels", SOSP 1987.
+//!
+//! A slot of level `k` covers `64^k` milliseconds. A timer waits in the highest
+//! level at which its time differs from now, and moves down as that slot comes
+//! up. Setting a timer takes constant time, and ringing it a few moves.
+//! Lean: wheel_misses_nothing, wheel_opens_in_time.
+
+const BITS: u32 = 6;
+const LEVELS: usize = 11;
+
+/// Something that rings once.
+#[derive(Clone, Copy)]
+pub(crate) struct Timer {
+    pub due: u64,
+    pub link: u32,
+    pub generation: u32,
+}
+
+pub(crate) struct Timers {
+    now: u64,
+    slots: Vec<Vec<Timer>>,
+    /// Which slots of each level are in use.
+    used: [u64; LEVELS],
+}
+
+impl Timers {
+    pub fn new(now: u64) -> Self {
+        Timers { now, slots: vec![Vec::new(); LEVELS << BITS], used: [0; LEVELS] }
+    }
+
+    /// `timer` must be due after now.
+    pub fn set(&mut self, timer: Timer) {
+        debug_assert!(timer.due > self.now);
+        let level = (63 - (self.now ^ timer.due).leading_zeros()) / BITS;
+        let slot = timer.due >> (level * BITS) & 63;
+        self.used[level as usize] |= 1 << slot;
+        self.slots[(level << BITS) as usize + slot as usize].push(timer);
+    }
+
+    /// Moves on to `to`, passing each timer that is due to `ring`. That may
+    /// return a later time to set it to.
+    pub fn advance(&mut self, to: u64, mut ring: impl FnMut(Timer) -> Option<u64>) {
+        while let Some(level) = self.used.iter().position(|&u| u != 0) {
+            // The slots of a level all start before those of the next one, and
+            // only slots ahead of now are in use.
+            let slot = self.used[level].trailing_zeros();
+            let shift = level as u32 * BITS;
+            let above = self.now.checked_shr(shift + BITS).unwrap_or(0);
+            let start = above.checked_shl(shift + BITS).unwrap_or(0) | (slot as u64) << shift;
+            if start > to {
+                break;
+            }
+            self.now = start;
+            self.used[level] &= !(1 << slot);
+            let at = (level << BITS) + slot as usize;
+            for timer in std::mem::take(&mut self.slots[at]) {
+                if timer.due > to {
+                    self.set(timer);
+                } else if let Some(due) = ring(timer) {
+                    debug_assert!(due > to);
+                    self.set(Timer { due, ..timer });
+                }
+            }
+        }
+        self.now = to;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_timer_rings_on_time() {
+        let mut x = 1u64;
+        let mut random = move || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            x >> 20
+        };
+        for start in [0, 63, 64, 4095, 1 << 40, u64::MAX - (1 << 41)] {
+            let mut now = start;
+            let mut timers = Timers::new(now);
+            let mut waiting = std::collections::BTreeMap::new();
+            for round in 0..20_000u32 {
+                if random() % 3 > 0 {
+                    let due = now + 1 + random() % (1 << (random() % 40));
+                    timers.set(Timer { due, link: round, generation: 0 });
+                    waiting.insert(round, due);
+                }
+                let to = now + random() % (1 << (random() % 24));
+                timers.advance(to, |t| {
+                    assert_eq!(waiting.remove(&t.link), Some(t.due), "rings once");
+                    assert!(t.due <= to);
+                    let again = t.link % 4 == 0 && random() % 2 == 0;
+                    again.then(|| {
+                        waiting.insert(t.link, to + 5);
+                        to + 5
+                    })
+                });
+                now = to;
+                assert!(waiting.values().all(|&due| due > now));
+            }
+            timers.advance(u64::MAX - 1, |t| {
+                waiting.remove(&t.link).unwrap();
+                None
+            });
+            assert!(waiting.is_empty());
+        }
+    }
+}

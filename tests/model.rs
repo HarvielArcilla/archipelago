@@ -75,6 +75,11 @@ impl Model {
     }
 
     fn make(&mut self, call: Call) {
+        self.apply(call);
+        self.settle();
+    }
+
+    fn apply(&mut self, call: Call) {
         match call {
             Call::Link(a, b, life) => {
                 self.known.extend([a, b]);
@@ -102,7 +107,10 @@ impl Model {
                 dead.into_iter().for_each(|k| self.unlink(k));
             }
         }
-        // Without links and counts, a thing is forgotten.
+    }
+
+    /// Without links and counts, a thing is forgotten.
+    fn settle(&mut self) {
         self.counts.retain(|_, c| *c != [0; 2]);
         self.known.clear();
         self.known.extend(self.links.keys().flat_map(|k| [k.0, k.1]));
@@ -126,6 +134,33 @@ impl Model {
             reached.extend(next);
         }
         None
+    }
+
+    /// As `islands`, for larger graphs.
+    fn fast_islands(&self) -> Vec<Vec<usize>> {
+        let mut near: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(a, b) in self.links.keys() {
+            if !self.hubs.contains(&a) && !self.hubs.contains(&b) {
+                near.entry(a).or_default().push(b);
+                near.entry(b).or_default().push(a);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut islands = Vec::new();
+        for &v in &self.known {
+            if !seen.insert(v) {
+                continue;
+            }
+            let mut island = vec![v];
+            let mut i = 0;
+            while i < island.len() {
+                let next = near.get(&island[i]).into_iter().flatten().copied();
+                island.extend(next.filter(|&w| seen.insert(w)));
+                i += 1;
+            }
+            islands.push(island);
+        }
+        islands
     }
 
     fn islands(&self) -> Vec<BTreeSet<usize>> {
@@ -613,6 +648,97 @@ fn large_islands_match_a_search() {
             assert_eq!(db.island_count(), islands);
         }
     }
+}
+
+/// Links that expire together, in meshes with very different parts dying. A
+/// second database is reopened before every step, so that its trees look quite
+/// different. Both must do exactly the same, and agree with a search.
+#[test]
+fn many_links_can_expire_at_once() {
+    let mut splits = 0;
+    for seed in 0..135 {
+        let mut rng = Rng(500 + seed);
+        let side = [6, 16, 30][seed as usize % 3];
+        let hub_limit = [None, Some(9), Some(30)][seed as usize / 3 % 3];
+        let glance = [0, 3, 512][seed as usize / 9 % 3];
+        let dir = fresh_dir(&format!("expire-{seed}"));
+        let mut db = Archipelago::in_memory(options(hub_limit, glance)).unwrap();
+        let mut twin = Archipelago::open(&dir, options(hub_limit, glance)).unwrap();
+        let mut model = Model { hub_limit, ..Model::default() };
+        let mut clock = 0;
+        for round in 0..6 {
+            let what = format!("seed {seed} round {round}");
+            // What goes dark at the end of the round: a corner, stripes, some
+            // devices, all, or nothing but a few links.
+            let (kind, cut) = (rng.below(5), 1 + rng.below(side));
+            let mut unlucky: Vec<bool> = (0..side * side).map(|_| rng.below(8) == 0).collect();
+            unlucky[0] |= kind == 2;
+            let dies = |v: usize| match kind {
+                0 => v / side < cut && v % side < cut,
+                1 => v / side % 5 == 2,
+                2 => unlucky[v],
+                3 => true,
+                _ => false,
+            };
+            for v in 0..side * side {
+                let near =
+                    [(v % side + 1 < side, v + 1), (true, v + side), (v % side > 0, v + side - 1)];
+                for (ok, w) in near {
+                    if !ok || w >= side * side || rng.below(10) == 0 {
+                        continue;
+                    }
+                    let soon = dies(v) || dies(w) || rng.below(40) == 0;
+                    let call = Call::Link(
+                        v,
+                        w,
+                        Some(if soon { 10 } else { 10 + 20 * rng.below(3) as u64 }),
+                    );
+                    make(&mut db, call);
+                    make(&mut twin, call);
+                    model.apply(call);
+                }
+                if rng.below(side) < 3 {
+                    // Many of these make a hub, and it stops being one again
+                    // while some of its links are still there.
+                    let life = if rng.below(4) == 0 { 30 } else { 10 };
+                    let call = Call::Link(rng.below(3) + side * side, v, Some(life));
+                    make(&mut db, call);
+                    make(&mut twin, call);
+                    model.apply(call);
+                }
+            }
+            twin.compact().unwrap();
+            drop(twin);
+            twin = Archipelago::open(&dir, options(hub_limit, glance)).unwrap();
+            clock += 10;
+            let call = Call::Advance(clock);
+            let changes = make(&mut db, call);
+            assert_eq!(changes, make(&mut twin, call), "{what}: they went separate ways");
+            model.make(call);
+            db.check();
+            twin.check();
+            let n = side * side + 3;
+            for v in 0..n {
+                let row = |db: &Archipelago| db.island(&name(v)).map(|i| (i.id, i.size));
+                assert_eq!(row(&db), row(&twin), "{what}");
+            }
+            let mut found = 0;
+            for island in model.fast_islands() {
+                found += 1;
+                let got = db.island(&name(island[0])).unwrap();
+                assert_eq!(got.size, island.len(), "{what}");
+                assert!(
+                    island.iter().all(|&v| db.island(&name(v)).unwrap().id == got.id),
+                    "{what}"
+                );
+            }
+            assert_eq!((db.island_count(), db.len()), (found, model.known.len()), "{what}");
+            splits += changes.len();
+        }
+        drop(twin);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(splits > 10_000);
 }
 
 /// A reopened database, built all at once, must behave as the original does.

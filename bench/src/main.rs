@@ -143,6 +143,54 @@ fn main_link(mut stores: Vec<Box<dyn Store>>) {
     }
 }
 
+/// A quarter of a mesh stops renewing, and its links all expire at once.
+fn dark(mut stores: Vec<Box<dyn Store>>) {
+    let side = 200;
+    let mut rng = world::Rng(3);
+    let mut start = Vec::new();
+    let inside = |v: usize| v / side < side / 2 && v % side < side / 2;
+    for v in 0..side * side {
+        let (x, y) = (v / side, v % side);
+        for (ok, w) in [
+            (y + 1 < side, v + 1),
+            (x + 1 < side, v + side),
+            (x + 1 < side && y + 1 < side, v + side + 1),
+            (x + 1 < side && y > 0, v + side - 1),
+        ] {
+            if ok {
+                let until = if inside(v) || inside(w) { 1_000 } else { 1_000_000 };
+                start.push((v as u32, w as u32, until));
+            }
+        }
+    }
+    (1..start.len()).rev().for_each(|i| start.swap(i, rng.below(i + 1)));
+    let lost = start.iter().filter(|l| l.2 == 1_000).count();
+    println!("\n### A site goes dark\n");
+    println!(
+        "{} devices in a mesh. {lost} of {} links expire at once.\n",
+        side * side,
+        start.len()
+    );
+    println!(
+        "| System | first right answer after, ms | each answer after that, ms |\n|---|---|---|"
+    );
+    let things = side * side;
+    let last = things as u32 - 1;
+    let w = World { name: "", things, marked: vec![last], start, start_clock: 1, calls: vec![] };
+    let want = ((things - side * side / 4) as i64, 1);
+    for s in &mut stores {
+        s.load(&w);
+        assert_eq!(s.check(last), (things as i64, 1));
+        let t = Instant::now();
+        s.clock(1_000);
+        assert_eq!(s.check(last), want, "{}", s.name());
+        let first = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        (0..20).for_each(|_| assert_eq!(s.check(last), want));
+        println!("| {} | {first:.1} | {:.3} |", s.name(), t.elapsed().as_secs_f64() * 1e3 / 20.0);
+    }
+}
+
 fn halves(n: usize) -> (World, u32) {
     let mut rng = world::Rng(n as u64);
     let half = n / 2;
@@ -371,6 +419,20 @@ fn main() {
             }
             main_link(stores);
         }
+        "dark" => {
+            let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(&env("ARCHIPELAGO")))];
+            if let Ok(at) = std::env::var("REDIS") {
+                stores.push(Box::new(Redis::new(&at)));
+            }
+            if let Ok(at) = std::env::var("FALKOR") {
+                stores.push(Box::new(Falkor::new(&at)));
+            }
+            if let Ok(at) = std::env::var("POSTGRES") {
+                stores.push(Box::new(PostgresLabels::new(&at)));
+                stores.push(Box::new(Postgres::new(&at)));
+            }
+            dark(stores);
+        }
         "algorithms" => {
             for w in &worlds() {
                 table(
@@ -396,6 +458,6 @@ fn main() {
             }
         }
         "followers" => followers(),
-        _ => panic!("use: algorithms, load, followers, databases or main-link"),
+        _ => panic!("use: algorithms, load, followers, databases, dark or main-link"),
     }
 }

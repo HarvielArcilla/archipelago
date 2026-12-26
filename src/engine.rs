@@ -7,8 +7,8 @@
 
 use crate::graph::{Change, Counts, Graph, IslandId, COUNTERS};
 use crate::index::Index;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use crate::timers::{Timer, Timers};
+use std::collections::HashMap;
 
 /// A deadline that never comes.
 pub(crate) const FOREVER: u64 = u64::MAX;
@@ -52,7 +52,7 @@ pub(crate) struct Engine {
     index: Index,
     /// One entry per link with a lifetime, due no later than its deadline.
     /// Renewals leave it alone. Lean: sweep_is_exact.
-    timers: BinaryHeap<Reverse<(u64, u32, u32)>>,
+    timers: Timers,
     clock: u64,
     hub_limit: Option<u32>,
     around: Vec<Around>,
@@ -88,7 +88,7 @@ impl Engine {
             links: Vec::new(),
             free: Vec::new(),
             index: Index::new(),
-            timers: BinaryHeap::new(),
+            timers: Timers::new(0),
             clock: 0,
             hub_limit,
             around: Vec::new(),
@@ -140,7 +140,10 @@ impl Engine {
 
     /// Forgets `v` if it has neither links nor counts.
     fn tidy(&mut self, v: u32) {
-        if self.around[v as usize].count == 0 && self.graph.counts(v) == Counts::default() {
+        if self.around[v as usize].count == 0
+            && self.graph.holds(v)
+            && self.graph.counts(v) == Counts::default()
+        {
             self.graph.remove_vertex(v);
             self.forgotten.push(v);
         }
@@ -273,7 +276,7 @@ impl Engine {
         };
         self.index.insert(ends, l, deadline);
         if deadline != FOREVER {
-            self.timers.push(Reverse((deadline, l, link.generation)));
+            self.timers.set(Timer { due: deadline, link: l, generation: link.generation });
         }
         if l as usize == self.links.len() {
             self.links.push(link);
@@ -300,45 +303,56 @@ impl Engine {
     pub fn unlink(&mut self, u: u32, v: u32, out: &mut Vec<Change>) -> bool {
         let link = self.index.remove(sorted(u, v));
         link.is_some_and(|l| {
-            self.drop_link(l, out);
+            self.drop_links(&[l], out);
             true
         })
     }
 
-    /// Drops a link that is no longer in the index.
-    fn drop_link(&mut self, l: u32, out: &mut Vec<Change>) {
-        self.detach(l);
-        let link = &mut self.links[l as usize];
-        let ends = link.ends;
-        link.alive = false;
-        link.generation = link.generation.wrapping_add(1);
-        self.free.push(l);
-        if !ends.iter().any(|&x| self.is_hub(x)) {
-            out.extend(self.graph.remove(l));
+    /// Drops links that are no longer in the index. The order does not matter.
+    fn drop_links(&mut self, dead: &[u32], out: &mut Vec<Change>) {
+        if self.hub_limit.is_none() {
+            self.graph.remove_all(dead, out);
+        } else {
+            let active = |l: &u32| !self.links[*l as usize].ends.iter().any(|&x| self.is_hub(x));
+            let active: Vec<u32> = dead.iter().copied().filter(active).collect();
+            self.graph.remove_all(&active, out);
         }
-        for x in ends {
+        for &l in dead {
+            self.detach(l);
+            let link = &mut self.links[l as usize];
+            link.alive = false;
+            link.generation = link.generation.wrapping_add(1);
+            self.free.push(l);
+        }
+        if let Some(limit) = self.hub_limit {
             // Coming back at half the limit means a vertex on the edge cannot
             // make every update pay for all its links.
             // Lean: hub_flips_are_paid_for.
-            let half = self.hub_limit.unwrap_or(0) / 2;
-            if self.is_hub(x) && self.around[x as usize].count <= half {
+            let ends = dead.iter().flat_map(|&l| self.links[l as usize].ends);
+            let mut back: Vec<u32> = ends
+                .filter(|&x| self.is_hub(x) && self.around[x as usize].count <= limit / 2)
+                .collect();
+            back.sort_unstable();
+            back.dedup();
+            for x in back {
                 self.hubs[x as usize] = false;
                 for m in self.active_around(x) {
                     out.extend(self.graph.insert(m, self.links[m as usize].ends));
                 }
             }
         }
-        ends.iter().for_each(|&x| self.tidy(x));
+        for &l in dead {
+            let ends = self.links[l as usize].ends;
+            ends.iter().for_each(|&x| self.tidy(x));
+        }
     }
 
     /// Makes `x` a hub: its links are remembered but connect nothing. `new` is
     /// the link that caused it and is not in the graph yet.
     fn retire(&mut self, x: u32, new: u32, out: &mut Vec<Change>) {
-        for m in self.active_around(x) {
-            if m != new {
-                out.extend(self.graph.remove(m));
-            }
-        }
+        let mut active = self.active_around(x);
+        active.retain(|&m| m != new);
+        self.graph.remove_all(&active, out);
         self.hubs[x as usize] = true;
     }
 
@@ -359,28 +373,22 @@ impl Engine {
         }
         self.clock = now;
         let mut dead = Vec::new();
-        while let Some(&Reverse((due, l, generation))) = self.timers.peek() {
-            if due > now {
-                break;
+        let (links, index) = (&self.links, &self.index);
+        self.timers.advance(now, |timer| {
+            let link = &links[timer.link as usize];
+            if !link.alive || link.generation != timer.generation {
+                return None;
             }
-            self.timers.pop();
-            let link = &self.links[l as usize];
-            if !link.alive || link.generation != generation {
-                continue;
-            }
-            let deadline = self.index.deadline(link.ends).expect("a live link is in the index");
+            let deadline = index.deadline(link.ends).expect("a live link is in the index");
             if deadline <= now {
-                dead.push((deadline, link.ends, l));
-            } else if deadline != FOREVER {
-                self.timers.push(Reverse((deadline, l, generation)));
+                dead.push(timer.link);
             }
+            Some(deadline).filter(|&d| d > now && d != FOREVER)
+        });
+        for &l in &dead {
+            self.index.remove(self.links[l as usize].ends);
         }
-        // By deadline, not by slot, so that a recovered database agrees.
-        dead.sort_unstable();
-        for (_, ends, l) in dead {
-            self.index.remove(ends);
-            self.drop_link(l, out);
-        }
+        self.drop_links(&dead, out);
     }
 
     /// Whether `add` would keep every possible island total within range.
@@ -439,11 +447,11 @@ impl Engine {
         }
         e.index.reserve(image.links.len());
         e.links.reserve(image.links.len());
-        let mut timers = Vec::new();
+        e.timers = Timers::new(image.clock);
         let mut active = Vec::with_capacity(image.links.len());
         for (l, &(ends, deadline)) in (0..).zip(&image.links) {
             if deadline != FOREVER {
-                timers.push(Reverse((deadline, l, 0)));
+                e.timers.set(Timer { due: deadline, link: l, generation: 0 });
             }
             e.links.push(Link { ends, next: [0; 2], prev: [0; 2], generation: 0, alive: true });
             e.attach(l);
@@ -452,7 +460,6 @@ impl Engine {
                 active.push((l, ends));
             }
         }
-        e.timers = timers.into();
         e.graph =
             Graph::build(glance, alive, &image.counts, &active, &image.names, image.next_name);
         e

@@ -76,5 +76,8 @@ fi
 sleep 1
 "$bench" databases
 stop_archipelago
+start_archipelago dark --manual-clock
+ARCHIPELAGO=127.0.0.1:7401 "$bench" dark
+stop_archipelago
 start_archipelago main --manual-clock
 ARCHIPELAGO=127.0.0.1:7401 "$bench" main-link

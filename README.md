@@ -20,16 +20,57 @@ $ redis-cli -p 7400
 It speaks the Redis protocol, so existing Redis clients work. It is also a Rust
 library with no dependencies: `Archipelago::open("data", options)`.
 
-## Is it for you?
+## How it compares
 
-Good fit: many services write links and ask about groups, groups can be large,
-and links keep expiring or breaking. Examples are fraud rings, device fleets
-that report their neighbors, and outages in a network.
+Average time to ask about one group, with everything on one 2-core machine:
+
+| Simulation | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, query |
+|---|---|---|---|---|---|
+| Fraud rings: groups up to 725 | **0.04 ms** | 0.08 ms | 0.94 ms | 14 ms | 1.0 ms |
+| Device fleet: one main group of 50,000 | **0.04 ms** | 0.07 ms | 289 ms | 29 ms | 414 ms |
+| Storm outage: groups of 10,000 | **0.04 ms** | 0.10 ms | 39 ms | 33 ms | 54 ms |
+
+Keeping groups right while links break is the harder part:
+
+| Event | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, query |
+|---|---|---|---|---|---|
+| A quarter of a 40,000-device mesh goes dark: time to the first right answer | **20 ms** | 18.6 s | 160 ms | 103 s | 325 ms |
+| Each answer after that | **0.01 ms** | 0.07 ms | 149 ms | 30 ms | 234 ms |
+| The one link between two halves of 100,000 things fails or returns | **0.08 ms** | 4.5 s | | | |
+
+The data is synthetic. These databases are not built for this question, and there
+are fairer and harder rivals: read [Simulations](#simulations) before you quote
+these numbers.
+
+## Use cases
+
+It fits when groups are large, links keep expiring or breaking, and many services
+ask about the group. These three are simulated in `bench/`:
+
+- **Fraud rings.** Link accounts to the devices, cards and addresses they use, for
+  90 days at a time. On every payment, ask how large the account's group is and
+  how much of it is flagged. `SPEND` puts one limit on a whole ring.
+- **Device fleets.** Devices report the neighbors they hear every few seconds, and
+  silence breaks the link. Ask which devices still reach a gateway.
+- **Outages.** Link lines, substations and homes. When a line fails, ask who still
+  has a source, and read `CHANGES` to learn which areas were cut off.
+
+These have the same shape but have not been tried:
+
+- **Networks and data centers:** which machines can still reach each other, from
+  health checks that expire.
+- **Coordinated accounts:** link accounts that post the same thing within minutes,
+  and look at groups that grow quickly.
+- **Shared limits:** one quota for all keys, tenants and machines that turn out to
+  belong together.
+- **Contamination and recalls:** batches linked by shared equipment for as long as
+  the exposure counts.
+- **Matching records:** customer profiles joined by evidence that can be withdrawn.
 
 Poor fit:
 
 - Groups that stay small, or only ever grow. A label per item is simpler.
-- One-way relationships, such as permissions or service dependencies.
+- One-way relationships, such as permissions, follows or service dependencies.
 - Groups inside a single program. Use the library, or a label per item.
 
 ## Commands
@@ -51,6 +92,8 @@ Poor fit:
 | `COMPACT`, `INFO`, `PING` | |
 
 - A renewal never shortens a link's life.
+- Links that expire together count as one change: each island that breaks is
+  reported once per part it falls into.
 - A thing with no links and no counts is forgotten, without an entry in
   `CHANGES`. If it comes back, it gets a new island id.
 - A thing with more links than `--hub-limit` is a hub. Its links are remembered
@@ -100,20 +143,29 @@ back with `--follow 10.0.0.2:7400`. Use addresses that the servers can reach.
 
 ## How it works
 
-The islands follow Holm, de Lichtenberg and Thorup, "Poly-logarithmic
-deterministic fully-dynamic algorithms for connectivity, minimum spanning tree,
-2-edge, and biconnectivity", J. ACM 48(4), 2001. With `n` things, adding and
-removing links costs O(log^2 n) amortized, and asking about an island O(log n)
-however large it is. "Amortized" matters: a rare single removal can still take
-milliseconds, though the simulations below stayed under 0.8 ms in process.
+With `n` things, adding and removing links costs O(log^2 n) amortized, and asking
+about an island O(log n) however large it is. "Amortized" matters: a rare single
+removal can still take milliseconds. In the simulations the slowest took 3 ms in
+process.
 
-Four choices make it fast:
+### Built on
 
-- **Wide trees.** Each island is an Euler tour kept in a B-tree with up to 64
-  entries per block. A small island is one block, and a million things are at
-  most six blocks deep.
-- **A short look first.** When a link breaks, nearby spare links are tried before
-  the full search. Longer looks spend only credit saved by earlier updates.
+| Idea | From | Here |
+|---|---|---|
+| Dynamic connectivity with levels | Holm, de Lichtenberg, Thorup, [J. ACM 48(4), 2001](https://doi.org/10.1145/502090.502095) | The core. Each link has a level that only goes up, which pays for searches |
+| Euler tour trees | Henzinger, King, [J. ACM 46(4), 1999](https://doi.org/10.1145/320211.320215) | Each island is stored as a walk around its spanning tree |
+| B-trees | Bayer, McCreight, [Acta Informatica 1, 1972](https://doi.org/10.1007/BF00288683) | The walk is kept in one, with up to 64 entries per block. A million things are at most six blocks deep |
+| Sampling before a full search | Iyer, Karger, Rahul, Thorup, [ACM JEA 6, 2001](https://doi.org/10.1145/945394.945398) | Nearby spare links are tried first. Longer looks spend only credit saved by earlier updates |
+| Removing links in batches | Acar, Anderson, Blelloch, Dhulipala, [SPAA 2019](https://arxiv.org/abs/1903.08794) | Links that expire together are removed together. Theirs is parallel; this one runs on one core |
+| Hierarchical timing wheels | Varghese, Lauck, [SOSP 1987](https://doi.org/10.1145/37499.37504) | Expiry in constant time per timer |
+| Terms and matching logs | Ongaro, Ousterhout, [USENIX ATC 2014](https://www.usenix.org/conference/atc14/technical-sessions/presentation/ongaro) (Raft) | How followers find where two logs part. There are no elections here |
+
+On top of these:
+
+- **Mass expiry.** When a site goes dark, spare links go first, all at once, so no
+  island is mended with a link that is about to go. Trees that lose many links are
+  taken apart by reading their walk once. Then the smallest piece looks for a way
+  out, again and again; the last and largest never has to.
 - **Renewals share.** Renewing raises one number, so renewals run in parallel
   with each other and with questions.
 - **Bulk loading.** Opening a database builds the trees directly instead of
@@ -121,6 +173,8 @@ Four choices make it fast:
 - **Compacting on the side.** Once the log passes 64 MB (`--compact-mb`) and the
   size of the last snapshot, a new log starts, and the old one is turned into a
   snapshot from the files alone. Everyone else goes on working.
+
+### Replication and proofs
 
 The log is the only thing that is replicated, byte for byte. Each server that
 starts to lead marks a new branch in it, which is how two servers find out where
@@ -138,6 +192,11 @@ standard ones, why each shortcut gives the right answer:
 | A removed link makes at most two islands | `split_in_two`, `remove_spare` |
 | A short look near the break can replace the full search | `no_way_out` |
 | A link is searched in vain at most log2 n times | `smaller_half_fits`, `few_levels` |
+| Links that expire together: spares can all go first | `spares_go_first` |
+| The last piece need not be searched | `last_piece_is_closed`, `closed_pieces_are_islands` |
+| The smallest piece may move up a level | `smallest_piece_fits` |
+| One reading of a walk makes any number of cuts | `keep_is_tour`, `shed_are_tours` |
+| The timing wheel rings on time | `wheel_misses_nothing`, `wheel_opens_in_time` |
 | Linking and cutting only rearranges the tour | `link_is_tour`, `cut_is_tour`, `turn_is_tour` |
 | Bulk loading gives a valid tour | `build_is_tour` |
 | Splitting a block keeps its entries and totals | `halve_flatten`, `total_is_of_walk`, `total_of_rest` |
@@ -167,9 +226,9 @@ Average time to ask about one island, in milliseconds:
 
 | World | Archipelago | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Fraud rings: 400,000 things, islands up to 725 | 0.04 | 0.81 | 13 | 0.88 |
-| Device fleet: 50,000 devices, one main island | 0.03 | 247 | 27 | 314 |
-| Storm outage: 200,000 homes, islands of 10,000 | 0.03 | 35 | 30 | 53 |
+| Fraud rings: 400,000 things, islands up to 725 | 0.04 | 0.94 | 14 | 1.0 |
+| Device fleet: 50,000 devices, one main island | 0.04 | 289 | 29 | 414 |
+| Storm outage: 200,000 homes, islands of 10,000 | 0.04 | 39 | 33 | 54 |
 
 Read these with care:
 
@@ -178,7 +237,7 @@ Read these with care:
   query, and FalkorDB the faster of two queries.
 - For Archipelago most of that time is the network round trip.
 - Half of all checks in the fraud world concern islands of 9 or fewer. There the
-  medians are closer: 0.03 ms against 0.10 for Redis and 0.14 for PostgreSQL.
+  medians are closer: 0.03 ms against 0.11 for Redis and 0.18 for PostgreSQL.
 - Slower systems were stopped after 20 seconds, so they finished fewer calls.
 - Neo4j was not tested.
 
@@ -190,20 +249,21 @@ Inside PostgreSQL, calls per second, with one client:
 
 | World | Archipelago | PostgreSQL with labels |
 |---|---|---|
-| Fraud rings | 28,467 | 12,459 |
-| Device fleet | 29,613 | 12,353 |
-| Storm outage | 29,672 | 5,438 |
+| Fraud rings | 27,160 | 10,363 |
+| Device fleet | 27,196 | 11,302 |
+| Storm outage | 27,407 | 5,189 |
 
-Questions take 0.06 to 0.09 ms there. Writes suffer when large groups break: 2.0
-ms on average and 77 ms at worst in the outage, against 0.04 and 0.7 ms.
+Questions take 0.07 to 0.10 ms there. Writes suffer when large groups break: 2.1
+ms on average and 85 ms at worst in the outage, against 0.04 and 2.1 ms. Our
+version of the labels is written in PL/pgSQL, and a better one may exist.
 
 Inside one program, calls per second:
 
 | World | Archipelago | Labels, by name | Labels, by number |
 |---|---|---|---|
-| Fraud rings | 1,465,633 | 1,173,393 | 3,213,876 |
-| Device fleet | 1,792,203 | 1,422,660 | 3,824,292 |
-| Storm outage | 1,139,479 | 300,842 | 445,216 |
+| Fraud rings | 1,343,100 | 1,134,764 | 2,914,809 |
+| Device fleet | 1,934,146 | 1,519,571 | 3,426,511 |
+| Storm outage | 850,379 | 257,111 | 324,142 |
 
 "By name" looks each thing up by its text key, as Archipelago does. "By number"
 skips that, and is over twice as fast when large groups rarely break. If your
@@ -211,14 +271,28 @@ things are already numbered and your groups stay small, use labels.
 
 | One link joins two halves; remove it and add it back | Archipelago | Labels |
 |---|---|---|
-| 1,024 things | 3.4 us | 114 us |
-| 65,536 things | 4.0 us | 9,859 us |
-| 1,048,576 things | 5.2 us | 428,827 us |
+| 1,024 things | 3.3 us | 110 us |
+| 65,536 things | 5.1 us | 12,514 us |
+| 1,048,576 things | 5.2 us | 431,521 us |
 
 This is Archipelago's best case: no detours, and the same link each time.
 
-With 8 clients sending 16 calls at a time, one server handled 776,294 (fraud),
-906,154 (fleet) and 531,193 (outage) calls per second. The clients shared its
+**A site goes dark.** 39,999 of the 158,802 links of a mesh expire at the same
+moment. Redis and the plain PostgreSQL query skip expired links as they walk, so
+nothing has to be updated, but every later question walks the group again.
+FalkorDB and the PostgreSQL labels have no expiry, so the client removes the links
+one call at a time, which is much of their time.
+
+In process, on a mesh of 202,500 devices, version 0.6 against 0.5:
+
+| What expires at once | 0.5 | 0.6 |
+|---|---|---|
+| A quarter of the site | 439 to 525 ms | 109 to 118 ms |
+| Links here and there, 28% of all | 441 to 464 ms | 216 to 236 ms |
+| Everything | 1,770 to 2,399 ms | 388 to 449 ms |
+
+With 8 clients sending 16 calls at a time, one server handled 795,104 (fraud),
+834,316 (fleet) and 555,693 (outage) calls per second. The clients shared its
 two cores.
 
 Followers, with all servers and clients on the same 2 cores and no real network
@@ -226,19 +300,19 @@ between them:
 
 | One client adding new links, every change on disk | Median | Slowest 1% |
 |---|---|---|
-| No follower | 0.15 ms | 0.85 ms |
-| 1 follower | 0.15 ms | 0.54 ms |
-| 1 follower, `--confirm 1` | 0.18 ms | 0.87 ms |
+| No follower | 0.15 ms | 1.1 ms |
+| 1 follower | 0.20 ms | 1.0 ms |
+| 1 follower, `--confirm 1` | 0.23 ms | 1.5 ms |
 
-A change shows on the follower 0.19 ms after it was sent. Between two machines,
+A change shows on the follower 0.24 ms after it was sent. Between two machines,
 add their round trip. After a burst of 40,000 to 200,000 calls, followers were
-level within 11 ms. A new follower of a million things is ready in 0.9 s. One
-follower made no clear difference to calls per second, and two cost 8 to 18%
-while sharing the two cores.
+level within 10 ms. A new follower of a million things is ready in a second. The
+effect of followers on calls per second was mostly within the noise, from 17% less
+to 19% more, although they share the two cores.
 
 Running for a long time, with one client writing throughout:
 
-| | This version | Compacting under a lock, never forgetting (0.4) |
+| | Since 0.5 | Compacting under a lock, never forgetting (0.4) |
 |---|---|---|
 | Slowest write during a compaction of a million things | 2 to 9 ms | 257 to 349 ms |
 | Memory after 5 million sessions that lived 0.2 s | 37 MB | 618 MB and growing |
@@ -259,13 +333,15 @@ the in-program labels: Redis and PostgreSQL manage most of their own memory.
   Followers add safety and capacity for questions, not for changes.
 - A follower cannot be followed.
 - A question can see a change that is not confirmed yet, and may still be lost.
-- Writes run one at a time.
+- Writes run one at a time. A mass expiry is one write: about 0.5 to 1 us per
+  link, so 0.1 to 0.2 s for 200,000 links, in which nothing else runs.
 - A compaction builds a second copy in memory: a million things took 230 MB
   normally and 600 MB meanwhile. It also keeps a core busy for a second or two.
 - No password or encryption, also between servers. It listens on 127.0.0.1
   unless told otherwise.
 - The tables that number things keep the size of the largest number there have
   been at a time, about 60 bytes each.
+- Data from another minor version does not open.
 - Not used in production by anyone yet.
 
 ## License

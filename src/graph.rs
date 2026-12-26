@@ -14,6 +14,9 @@
 
 use crate::tour::{arc, Block, Dense, Sparse, Table, Total, Tours, ARC, SPARE, TREE_HERE};
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 /// How many counters every vertex has.
 pub(crate) const COUNTERS: usize = 4;
 pub(crate) type Counts = [i64; COUNTERS];
@@ -76,6 +79,10 @@ struct Level<T, P> {
     spares: P,
 }
 
+/// Cutting one edge takes about as long as reading the walk of this many
+/// vertices. A tree that loses more edges than that is read whole.
+const READ_ALL: usize = if cfg!(tiny_blocks) { 4 } else { 32 };
+
 enum Glance {
     Found(u32),
     NothingThere,
@@ -129,13 +136,13 @@ impl<T: Total, P: Table> Level<T, P> {
         }
     }
 
-    /// The smaller of the trees of `u` and `v`, and which of the two is in it.
-    fn smaller(&self, u: u32, v: u32) -> (Block, u32) {
-        let (ru, rv) = (self.tours.root(u), self.tours.root(v));
-        if self.tours.size(ru) <= self.tours.size(rv) {
-            (ru, u)
+    /// Whichever of `u` and `v` is in the smaller tree.
+    fn smaller(&self, u: u32, v: u32) -> u32 {
+        let size = |x| self.tours.size(self.tours.root(x));
+        if size(u) <= size(v) {
+            u
         } else {
-            (rv, v)
+            v
         }
     }
 
@@ -219,6 +226,8 @@ pub(crate) struct Graph {
     next_name: u64,
     edges: Vec<Edge>,
     islands: usize,
+    /// The next tag for a part of a tree. See [`rejoin`](Self::rejoin).
+    next_tag: u64,
     /// Spares that any removal may look at, per level, before the full search.
     glance: u64,
     /// Spares that removals may look at beyond that. Every update adds `glance`,
@@ -259,6 +268,7 @@ impl Graph {
             next_name: 1,
             edges: Vec::new(),
             islands: 0,
+            next_tag: 1 << 63,
             glance: glance as u64,
             savings: 0,
         }
@@ -277,6 +287,10 @@ impl Graph {
         let name = self.fresh_name();
         self.base.tours.set_tag(self.root(v), name);
         self.islands += 1;
+    }
+
+    pub fn holds(&self, v: u32) -> bool {
+        self.base.tours.holds(v)
     }
 
     /// Removes `v`, which must have no edges and no counts.
@@ -347,7 +361,7 @@ impl Graph {
             return None;
         }
         // Ties go to the older identifier.
-        let rank = |r| (self.size(r), std::cmp::Reverse(self.name(r)));
+        let rank = |r| (self.size(r), Reverse(self.name(r)));
         let (kept, absorbed) = if rank(ru) > rank(rv) { (ru, rv) } else { (rv, ru) };
         let (kept, absorbed) = (self.name(kept), self.name(absorbed));
         self.edges[e as usize].kind = Kind::Tree;
@@ -398,11 +412,208 @@ impl Graph {
         }
     }
 
-    /// Looks for a level-`i` spare that rejoins the trees of `u` and `v`. A look
-    /// that moves nothing comes first, since the full search has to move the
-    /// whole smaller tree up a level even if a detour is close by.
+    /// Removes any number of edges at once, all of which must be present. The
+    /// result depends only on the graph and the edges, not on their order: of
+    /// each island's parts, the largest keeps the name, and of equal ones that
+    /// with the lowest end of a removed edge.
+    pub fn remove_all(&mut self, dead: &[u32], out: &mut Vec<Change>) {
+        if let [e] = dead {
+            out.extend(self.remove(*e));
+            return;
+        }
+        self.savings = self.savings.saturating_add(self.glance * dead.len() as u64);
+        // Spares first, so that no search finds an edge that is about to go.
+        // Lean: spares_go_first.
+        let mut trees = Vec::new();
+        for &e in dead {
+            let Edge { ends: [u, v], kind, level, .. } = self.edges[e as usize];
+            self.edges[e as usize].kind = Kind::Absent;
+            if kind == Kind::Tree {
+                trees.push(e);
+            } else {
+                at!(mut self, level as usize, l => l.remove_spare(&mut self.edges, e));
+                self.tidy(u, v, level as usize);
+            }
+        }
+        if trees.is_empty() {
+            return;
+        }
+
+        // The trees that fall apart, per level: each edge with its tree.
+        let level = |g: &Self, e: u32| g.edges[e as usize].level as usize;
+        let top = trees.iter().map(|&e| level(self, e)).max().unwrap_or(0);
+        let mut cuts: Vec<Vec<(u64, u32)>> = Vec::new();
+        for i in 0..=top {
+            let cut = trees.iter().filter(|&&e| level(self, e) >= i);
+            let tree = |e: u32| {
+                let u = self.edges[e as usize].ends[0];
+                // The name at the bottom, where it has to be put back.
+                if i == 0 {
+                    self.name(self.root(u)).0
+                } else {
+                    self.upper[i - 1].tours.root(u) as u64
+                }
+            };
+            let mut cut: Vec<(u64, u32)> = cut.map(|&e| (tree(e), e)).collect();
+            cut.sort_unstable();
+            cuts.push(cut);
+        }
+        for (i, cut) in cuts.iter().enumerate().skip(1) {
+            cut.iter().for_each(|&(_, e)| self.upper[i - 1].tours.cut(e));
+        }
+        for group in cuts[0].chunk_by(|a, b| a.0 == b.0) {
+            let root = self.root(self.edges[group[0].1 as usize].ends[0]);
+            if group.len() * READ_ALL >= self.size(root) {
+                let edges = &self.edges;
+                self.base.tours.cut_many(root, |e| edges[e as usize].kind == Kind::Absent);
+            } else {
+                group.iter().for_each(|&(_, e)| self.base.tours.cut(e));
+            }
+        }
+
+        // From the top down, as after a single cut.
+        for i in (1..=top).rev() {
+            for group in cuts[i].chunk_by(|a, b| a.0 == b.0) {
+                self.rejoin(i, group);
+            }
+        }
+        let mut broken = Vec::new();
+        for group in cuts[0].chunk_by(|a, b| a.0 == b.0) {
+            let parts = self.rejoin(0, group);
+            if parts.len() == 1 {
+                self.base.tours.set_tag(self.root(parts[0]), group[0].0);
+            } else {
+                broken.push((group[0].0, parts));
+            }
+        }
+        for &e in &trees {
+            let [u, v] = self.edges[e as usize].ends;
+            (1..=level(self, e)).for_each(|i| self.tidy(u, v, i));
+        }
+        if !broken.is_empty() {
+            self.name_parts(dead, broken, out);
+        }
+    }
+
+    /// Joins the parts of one tree of `F_i` again as far as level-`i` spares
+    /// allow. `cuts` are the edges it lost. Returns a vertex of each part left.
+    ///
+    /// Always takes the smallest part, which may therefore move up a level, and
+    /// never has to search the last one.
+    /// Lean: smallest_piece_fits, last_piece_is_closed, closed_pieces_are_islands.
+    fn rejoin(&mut self, i: usize, cuts: &[(u64, u32)]) -> Vec<u32> {
+        // Roots are tagged with the part they belong to. These tags are never
+        // used twice, and differ from every name.
+        let first = self.next_tag;
+        // A vertex and the size of each part.
+        let mut parts: Vec<(u32, u32)> = Vec::with_capacity(cuts.len() + 1);
+        let mut done = Vec::new();
+        let mut queue = Vec::new();
+        for &(_, e) in cuts {
+            for v in self.edges[e as usize].ends {
+                at!(mut self, i, l => {
+                    let root = l.tours.root(v);
+                    if l.tours.tag(root) < first {
+                        let k = parts.len() as u32;
+                        l.tours.set_tag(root, first + k as u64);
+                        let size = l.tours.size(root);
+                        parts.push((v, size));
+                        if l.tours.has_mark(root, SPARE) {
+                            queue.push(Reverse((size, k)));
+                        } else {
+                            done.push(v); // Lean: no_way_out
+                        }
+                    }
+                });
+            }
+        }
+        self.next_tag += parts.len() as u64;
+        let mut left = queue.len();
+        let mut queue = BinaryHeap::from(queue);
+        while let Some(Reverse((size, k))) = queue.pop() {
+            let (v, now) = parts[k as usize];
+            if size != now {
+                continue; // It has grown since, or is part of another.
+            }
+            if left == 1 {
+                done.push(v);
+                break;
+            }
+            left -= 1;
+            let Some(e) = self.way_out(v, i) else {
+                done.push(v);
+                continue;
+            };
+            let tag = |g: &Self, x: u32| at!(g, i, l => l.tours.tag(l.tours.root(x)));
+            let [a, b] = self.edges[e as usize].ends;
+            let own = first + k as u64;
+            let other = if tag(self, a) == own { tag(self, b) } else { tag(self, a) };
+            self.join(e, i);
+            at!(mut self, i, l => l.tours.set_tag(l.tours.root(v), other));
+            let other = (other - first) as u32;
+            parts[k as usize].1 = 0;
+            parts[other as usize].1 += size;
+            queue.push(Reverse((parts[other as usize].1, other)));
+        }
+        done
+    }
+
+    /// Names the parts of islands that broke, given as each old name with a
+    /// vertex of each part.
+    fn name_parts(&mut self, dead: &[u32], broken: Vec<(u64, Vec<u32>)>, out: &mut Vec<Change>) {
+        // The lowest end of a removed edge in each part. Every tag set here is
+        // replaced by a name below.
+        let first = self.next_tag;
+        let mut lowest = Vec::new();
+        for (_, parts) in &broken {
+            for &v in parts {
+                self.base.tours.set_tag(self.root(v), first + lowest.len() as u64);
+                lowest.push(u32::MAX);
+            }
+        }
+        for &e in dead {
+            for v in self.edges[e as usize].ends {
+                let tag = self.base.tours.tag(self.root(v));
+                if tag >= first {
+                    let low = &mut lowest[(tag - first) as usize];
+                    *low = v.min(*low);
+                }
+            }
+        }
+        // Islands come in order of their names, so that new names do not depend on
+        // how the trees happen to look.
+        let mut lowest = lowest.into_iter();
+        for (name, parts) in broken {
+            let size = |v| Reverse(self.size(self.root(v)));
+            let mut parts: Vec<_> =
+                parts.into_iter().zip(&mut lowest).map(|(v, low)| (size(v), low)).collect();
+            parts.sort_unstable();
+            self.base.tours.set_tag(self.root(parts[0].1), name);
+            for &(_, v) in &parts[1..] {
+                let created = self.fresh_name();
+                self.base.tours.set_tag(self.root(v), created);
+                out.push(Change::Split { kept: IslandId(name), created: IslandId(created) });
+            }
+            self.islands += parts.len() - 1;
+        }
+    }
+
+    /// Looks for a level-`i` spare that rejoins the trees of `u` and `v`.
     fn reconnect(&mut self, u: u32, v: u32, i: usize) -> bool {
-        let (small, end) = at!(self, i, l => l.smaller(u, v));
+        let end = at!(self, i, l => l.smaller(u, v));
+        let found = self.way_out(end, i);
+        found.is_some_and(|e| {
+            self.join(e, i);
+            true
+        })
+    }
+
+    /// Finds a level-`i` spare that leaves the tree of `end` and takes it out of
+    /// its lists. The tree must be at most half of what it was cut from. A look
+    /// that moves nothing comes first, since the full search has to move the
+    /// whole tree up a level even if a way out is close by.
+    fn way_out(&mut self, end: u32, i: usize) -> Option<u32> {
+        let small = at!(self, i, l => l.tours.root(end));
         // Longer than this, and the full search would be no worse.
         let useful = 4 * at!(self, i, l => l.tours.size(small)) as u64;
         let spend = self.savings.min(useful);
@@ -412,17 +623,16 @@ impl Graph {
         match seen {
             Glance::Found(e) => {
                 at!(mut self, i, l => l.remove_spare(&mut self.edges, e));
-                self.join(e, i);
-                true
+                Some(e)
             }
-            Glance::NothingThere => false, // Lean: no_way_out
+            Glance::NothingThere => None, // Lean: no_way_out
             Glance::GaveUp => self.search(small, i),
         }
     }
 
     /// The full search. Everything it inspects in vain moves up a level, which
     /// pays for it. Lean: smaller_half_fits, few_levels.
-    fn search(&mut self, small: Block, i: usize) -> bool {
+    fn search(&mut self, small: Block, i: usize) -> Option<u32> {
         let (trees, spares, found) = at!(mut self, i, l => l.harvest(&mut self.edges, small));
         if self.upper.len() == i {
             self.upper.push(Level::new());
@@ -439,10 +649,7 @@ impl Graph {
             self.edges[e as usize].level = i as u8 + 1;
             up.add_spare(&mut self.edges, e);
         }
-        found.is_some_and(|e| {
-            self.join(e, i);
-            true
-        })
+        found
     }
 
     /// Turns level-`i` edge `e`, no longer in any list, into a tree edge.

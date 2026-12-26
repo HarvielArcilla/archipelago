@@ -260,6 +260,91 @@ theorem build_is_tour (p : α) (t : Below α) : Goes p (t.walk p) p := by
   | cons v kids rest ih1 ih2 =>
     exact ⟨rfl, rfl, goes_append.2 ⟨v, ih1 v, rfl, ih2 p⟩⟩
 
+/-! ## Removing many links at once
+
+When a site goes dark, thousands of links expire together. Removing them one at
+a time would mend islands with links that are about to go too. -/
+
+/-- Spares first: they can all go at once. Whatever keeps the spanning forest
+`F` has the same islands as before, so nothing needs to be looked for. After
+this, no search can find a link that is about to go. -/
+theorem spares_go_first {F H : Links α} (spans : ∀ a b, Conn G a b → Conn F a b)
+    (keeps : ∀ x y, F x y → H x y) (within : ∀ x y, H x y → G x y) :
+    Conn H a b ↔ Conn G a b :=
+  ⟨Conn.mono within, fun h => (spans _ _ h).mono keeps⟩
+
+/-- Piece `j` has no link to another piece. -/
+def Closed {ι : Type} (G : Links α) (piece : α → ι) (j : ι) : Prop :=
+  ∀ x y, G x y ∨ G y x → piece x = j → piece y = j
+
+/-- The search takes the smallest piece each time and either joins it to another
+or finds that it is closed. The last piece need not be searched at all, however
+large it is: if all others are closed, so is it. -/
+theorem last_piece_is_closed {ι : Type} {piece : α → ι} {last : ι}
+    (others : ∀ j, j ≠ last → Closed G piece j) : Closed G piece last := by
+  intro x y e hx
+  apply Classical.byContradiction
+  intro hy
+  exact hy ((others _ hy y x e.symm rfl).symm.trans hx)
+
+/-- Once every piece is closed and connected in itself, the pieces are the
+islands. -/
+theorem closed_pieces_are_islands {ι : Type} {piece : α → ι}
+    (closed : ∀ j, Closed G piece j) (whole : ∀ x y, piece x = piece y → Conn G x y) :
+    Conn G a b ↔ piece a = piece b := by
+  refine ⟨fun h => ?_, whole a b⟩
+  induction h with
+  | refl => rfl
+  | step e _ ih => exact (closed _ _ _ e rfl).symm.trans ih
+
+/-- The smallest of several pieces is at most half of what the tree was, so its
+edges may move up a level, as after a single cut. -/
+theorem smallest_piece_fits {i s t rest n : Nat} (h : 2 ^ i * (s + t + rest) ≤ n)
+    (hs : s ≤ t) : 2 ^ (i + 1) * s ≤ n :=
+  smaller_half_fits (Nat.le_trans (Nat.mul_le_mul_left _ (by omega)) h) hs
+
+/-- The walk of the piece around `p` when the edges in `dead` are gone. -/
+def Below.keep (dead : α → α → Bool) (p : α) : Below α → List (Entry α)
+  | .none => []
+  | .cons v kids rest =>
+    if dead p v then rest.keep dead p
+    else .arc p v :: .vertex v :: kids.keep dead v ++ .arc v p :: rest.keep dead p
+
+/-- The walks of all other pieces, each with the vertex where it starts. -/
+def Below.shed (dead : α → α → Bool) (p : α) : Below α → List (α × List (Entry α))
+  | .none => []
+  | .cons v kids rest =>
+    (if dead p v then [(v, .vertex v :: kids.keep dead v)] else []) ++
+      kids.shed dead v ++ rest.shed dead p
+
+theorem keep_is_tour (dead : α → α → Bool) (p : α) (t : Below α) :
+    Goes p (t.keep dead p) p := by
+  induction t generalizing p with
+  | none => rfl
+  | cons v kids rest ih1 ih2 =>
+    unfold Below.keep
+    split
+    · exact ih2 p
+    · exact ⟨rfl, rfl, goes_append.2 ⟨v, ih1 v, rfl, ih2 p⟩⟩
+
+/-- Reading the walk once cuts any number of edges: it falls apart into the walks
+of the pieces, each a round trip. -/
+theorem shed_are_tours (dead : α → α → Bool) (p : α) (t : Below α) :
+    ∀ w ∈ t.shed dead p, Goes w.1 w.2 w.1 := by
+  induction t generalizing p with
+  | none => simp [Below.shed]
+  | cons v kids rest ih1 ih2 =>
+    intro w hw
+    simp only [Below.shed, List.mem_append] at hw
+    rcases hw with (hw | hw) | hw
+    · split at hw
+      · simp only [List.mem_singleton] at hw
+        subst hw
+        exact ⟨rfl, keep_is_tour dead v kids⟩
+      · simp at hw
+    · exact ih1 v w hw
+    · exact ih2 p w hw
+
 /-! ## Blocks
 
 A walk is kept in a B-tree: a leaf holds entries, and a block of height `h + 1`
@@ -423,6 +508,17 @@ theorem sweep_is_exact {β : Type} {d : β → Nat} {alive : β → Prop}
     by_cases c : now < due
     · exact ⟨due, List.mem_filterMap.2 ⟨_, m, by simp [c]⟩, k⟩
     · exact ⟨d l, List.mem_filterMap.2 ⟨_, m, by simp [c, hd]⟩, Nat.le_refl _⟩
+
+/-- Timers wait in slots `width` wide. Opening every slot whose start has come
+misses no timer that is due, so timers need no order within a slot. -/
+theorem wheel_misses_nothing {due now width : Nat} (h : due ≤ now) :
+    due / width * width ≤ now :=
+  Nat.le_trans (Nat.div_mul_le_self due width) h
+
+/-- And a timer in a slot that has not started is not due. -/
+theorem wheel_opens_in_time {due now width : Nat} (h : now < due / width * width) :
+    now < due :=
+  Nat.lt_of_lt_of_le h (Nat.div_mul_le_self due width)
 
 /-! ## Savings -/
 
@@ -709,3 +805,6 @@ end Archipelago
 #print axioms Archipelago.trees_are_shallow
 #print axioms Archipelago.continue_is_safe
 #print axioms Archipelago.confirmed_survives
+#print axioms Archipelago.last_piece_is_closed
+#print axioms Archipelago.closed_pieces_are_islands
+#print axioms Archipelago.shed_are_tours

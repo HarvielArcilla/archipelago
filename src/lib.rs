@@ -35,6 +35,7 @@ mod lineage;
 mod log;
 mod replica;
 pub mod server;
+mod timers;
 mod tour;
 
 use engine::{Engine, FOREVER};

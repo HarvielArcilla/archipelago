@@ -19,8 +19,9 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-/// Changes when servers of different versions can no longer talk.
-const VERSION: &str = "1";
+/// Changes when servers of different versions can no longer talk, or would make
+/// something else of the same log.
+const VERSION: &str = "2";
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// A leader that is silent for this long is gone.
 const SILENCE: Duration = Duration::from_secs(5);
