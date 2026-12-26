@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 614" role="img" aria-label="Archipelago is up to 5.9 times better and up to 2.8 times worse than the best other system">
-<title>Archipelago is up to 5.9 times better and up to 2.8 times worse than the best other system</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 614" role="img" aria-label="Archipelago relative to the best alternative per task, from 5.9 times better to 2.8 times worse">
+<title>Archipelago relative to the best alternative per task, from 5.9 times better to 2.8 times worse</title>
 <style>
 svg { --bg: #ffffff; --ink: #191919; --soft: #666666; --line: #c9c9c9; --box: #f5f5f5;
   --blue: #257de0; --orange: #f47230; --aqua: #00b894; }
@@ -9,8 +9,8 @@ text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans
 .b { font-weight: 600; } .s { fill: var(--soft); font-size: 14px; } .m { text-anchor: middle; } .e { text-anchor: end; }
 </style>
 <rect width="640" height="614" rx="10" fill="var(--bg)"/>
-<text x="20" y="32" class="b">Where Archipelago wins and where it loses</text>
-<text x="20" y="54" class="s">Against the best other system in each task, one client, one 2-core machine</text>
+<text x="20" y="32" class="b">Archipelago relative to the best alternative per task</text>
+<text x="20" y="54" class="s">Ratio of latency, time or memory. One client, 2-core machine. Log scale</text>
 <line x1="350" y1="80" x2="350" y2="546" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
 <text x="350" y="566" class="s m">4x</text>
 <line x1="398" y1="80" x2="398" y2="546" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
@@ -19,64 +19,64 @@ text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans
 <text x="494" y="566" class="s m">2x</text>
 <line x1="542" y1="80" x2="542" y2="546" stroke="var(--line)" stroke-width="1" stroke-linecap="round"/>
 <text x="542" y="566" class="s m">4x</text>
-<text x="20" y="97" class="">First answer after a site goes dark</text>
-<text x="20" y="114" class="s">best other: Redis</text>
+<text x="20" y="97" class="">First answer after 25% of links expire</text>
+<text x="20" y="114" class="s">vs. Redis</text>
 <rect x="446.0" y="86" width="123.3" height="20" rx="4.0" fill="var(--blue)"/>
 <rect x="446" y="86" width="6" height="20" fill="var(--blue)"/>
 <text x="576.3" y="101" class="">5.9x</text>
-<text x="20" y="139" class="">Steps between two people</text>
-<text x="20" y="156" class="s">best other: FalkorDB</text>
+<text x="20" y="139" class="">Shortest path</text>
+<text x="20" y="156" class="s">vs. FalkorDB</text>
 <rect x="446.0" y="128" width="109.3" height="20" rx="4.0" fill="var(--blue)"/>
 <rect x="446" y="128" width="6" height="20" fill="var(--blue)"/>
 <text x="562.3" y="143" class="">4.8x</text>
-<text x="20" y="181" class="">Ask about a group of 50,000</text>
-<text x="20" y="198" class="s">best other: PostgreSQL, labels</text>
+<text x="20" y="181" class="">Island query, 50,000 nodes</text>
+<text x="20" y="198" class="s">vs. PostgreSQL, labels</text>
 <rect x="446.0" y="170" width="37.2" height="20" rx="4.0" fill="var(--blue)"/>
 <rect x="446" y="170" width="6" height="20" fill="var(--blue)"/>
 <text x="490.2" y="185" class="">1.7x</text>
-<text x="20" y="223" class="">Links of links</text>
-<text x="20" y="240" class="s">best other: Redis</text>
+<text x="20" y="223" class="">Nodes at distance 2</text>
+<text x="20" y="240" class="s">vs. Redis</text>
 <rect x="446.0" y="212" width="17.8" height="20" rx="4.0" fill="var(--blue)"/>
 <rect x="446" y="212" width="6" height="20" fill="var(--blue)"/>
 <text x="470.8" y="227" class="">1.3x</text>
-<text x="20" y="265" class="">Is there a link between these two?</text>
-<text x="20" y="282" class="s">best other: Redis</text>
+<text x="20" y="265" class="">Link lookup</text>
+<text x="20" y="282" class="s">vs. Redis</text>
 <rect x="442.0" y="254" width="4.0" height="20" rx="2.0" fill="var(--orange)"/>
 <text x="435.0" y="269" class="e">1.1x</text>
-<text x="20" y="307" class="">New link, safely on disk</text>
-<text x="20" y="324" class="s">best other: Redis</text>
+<text x="20" y="307" class="">Durable link insertion</text>
+<text x="20" y="324" class="s">vs. Redis</text>
 <rect x="441.9" y="296" width="4.1" height="20" rx="2.0" fill="var(--orange)"/>
 <text x="434.9" y="311" class="e">1.1x</text>
-<text x="20" y="349" class="">List 20 direct links</text>
-<text x="20" y="366" class="s">best other: Redis</text>
+<text x="20" y="349" class="">List 20 neighbors</text>
+<text x="20" y="366" class="s">vs. Redis</text>
 <rect x="436.4" y="338" width="9.6" height="20" rx="4.0" fill="var(--orange)"/>
 <rect x="440" y="338" width="6" height="20" fill="var(--orange)"/>
 <text x="429.4" y="353" class="e">1.1x</text>
-<text x="20" y="391" class="">Memory, links that expire</text>
-<text x="20" y="408" class="s">best other: Redis</text>
+<text x="20" y="391" class="">Memory, expiring links</text>
+<text x="20" y="408" class="s">vs. Redis</text>
 <rect x="421.9" y="380" width="24.1" height="20" rx="4.0" fill="var(--orange)"/>
 <rect x="440" y="380" width="6" height="20" fill="var(--orange)"/>
 <text x="414.9" y="395" class="e">1.4x</text>
-<text x="20" y="433" class="">Small groups, inside one program</text>
-<text x="20" y="450" class="s">best other: labels by number</text>
+<text x="20" y="433" class="">In-process calls, small islands</text>
+<text x="20" y="450" class="s">vs. labels by number</text>
 <rect x="414.5" y="422" width="31.5" height="20" rx="4.0" fill="var(--orange)"/>
 <rect x="440" y="422" width="6" height="20" fill="var(--orange)"/>
 <text x="407.5" y="437" class="e">1.6x</text>
-<text x="20" y="475" class="">Load 500,000 links</text>
-<text x="20" y="492" class="s">best other: PostgreSQL</text>
+<text x="20" y="475" class="">Bulk load, 500,000 links</text>
+<text x="20" y="492" class="s">vs. PostgreSQL</text>
 <rect x="398.0" y="464" width="48.0" height="20" rx="4.0" fill="var(--orange)"/>
 <rect x="440" y="464" width="6" height="20" fill="var(--orange)"/>
 <text x="391.0" y="479" class="e">2.0x</text>
-<text x="20" y="517" class="">Memory, links that never expire</text>
-<text x="20" y="534" class="s">best other: Redis</text>
+<text x="20" y="517" class="">Memory, non-expiring links</text>
+<text x="20" y="534" class="s">vs. Redis</text>
 <rect x="374.4" y="506" width="71.6" height="20" rx="4.0" fill="var(--orange)"/>
 <rect x="440" y="506" width="6" height="20" fill="var(--orange)"/>
 <text x="367.4" y="521" class="e">2.8x</text>
 <line x1="446" y1="76" x2="446" y2="550" stroke="var(--soft)" stroke-width="1.5" stroke-linecap="round"/>
-<text x="446" y="566" class="s m">same</text>
+<text x="446" y="566" class="s m">1x</text>
 <rect x="20" y="583" width="12" height="12" rx="2" fill="var(--blue)"/>
-<text x="40" y="594" class="s">Archipelago is this many times better</text>
+<text x="40" y="594" class="s">Archipelago better</text>
 <rect x="330" y="583" width="12" height="12" rx="2" fill="var(--orange)"/>
-<text x="350" y="594" class="s">this many times worse</text>
+<text x="350" y="594" class="s">Archipelago worse</text>
 
 </svg>

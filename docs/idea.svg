@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 284" role="img" aria-label="Links that run out break an island only when no other link holds it together">
-<title>Links that run out break an island only when no other link holds it together</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 284" role="img" aria-label="Expiry of a link splits an island only if no other path connects its ends">
+<title>Expiry of a link splits an island only if no other path connects its ends</title>
 <style>
 svg { --bg: #ffffff; --ink: #191919; --soft: #666666; --line: #c9c9c9; --box: #f5f5f5;
   --blue: #257de0; --orange: #f47230; --aqua: #00b894; }
@@ -9,7 +9,7 @@ text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans
 .b { font-weight: 600; } .s { fill: var(--soft); font-size: 14px; } .m { text-anchor: middle; } .e { text-anchor: end; }
 </style>
 <rect width="640" height="284" rx="10" fill="var(--bg)"/>
-<text x="110" y="34" class="b m">Links are renewed</text>
+<text x="110" y="34" class="b m">All links live</text>
 <polygon points="62,76 132,81 152,151 147,211 82,201 97,136" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
 <line x1="62" y1="76" x2="132" y2="81" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
 <line x1="62" y1="76" x2="97" y2="136" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
@@ -23,8 +23,8 @@ text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans
 <circle cx="152" cy="151" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
 <circle cx="82" cy="201" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
 <circle cx="147" cy="211" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
-<text x="110" y="262" class="s m">one island of 6</text>
-<text x="316" y="34" class="b m">One link runs out</text>
+<text x="110" y="262" class="s m">1 island, 6 nodes</text>
+<text x="316" y="34" class="b m">A redundant link expires</text>
 <polygon points="268,76 338,81 358,151 353,211 288,201 303,136" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
 <line x1="268" y1="76" x2="338" y2="81" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
 <line x1="268" y1="76" x2="303" y2="136" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
@@ -38,8 +38,8 @@ text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans
 <circle cx="358" cy="151" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
 <circle cx="288" cy="201" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
 <circle cx="353" cy="211" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
-<text x="316" y="262" class="s m">still one island</text>
-<text x="522" y="34" class="b m">Another runs out</text>
+<text x="316" y="262" class="s m">1 island, 6 nodes</text>
+<text x="522" y="34" class="b m">A bridge expires</text>
 <polygon points="474,76 544,81 564,151 509,136" fill="var(--blue)" stroke="var(--blue)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
 <polygon points="494,201 559,211" fill="var(--orange)" stroke="var(--orange)" stroke-width="44" stroke-linejoin="round" opacity="0.13"/>
 <line x1="474" y1="76" x2="544" y2="81" stroke="var(--soft)" stroke-width="2" stroke-linecap="round"/>
@@ -54,6 +54,6 @@ text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, "Liberation Sans
 <circle cx="564" cy="151" r="8" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>
 <circle cx="494" cy="201" r="8" fill="var(--orange)" stroke="var(--bg)" stroke-width="2"/>
 <circle cx="559" cy="211" r="8" fill="var(--orange)" stroke="var(--bg)" stroke-width="2"/>
-<text x="522" y="262" class="s m">two islands: 4 and 2</text>
+<text x="522" y="262" class="s m">2 islands, 4 and 2 nodes</text>
 
 </svg>

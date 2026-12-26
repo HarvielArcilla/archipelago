@@ -65,9 +65,9 @@ def idea():
     links = [(0, 1), (0, 2), (1, 2), (2, 3), (2, 4), (4, 5)]
     body = ""
     panels = [
-        ("Links are renewed", "one island of 6", set()),
-        ("One link runs out", "still one island", {(1, 2)}),
-        ("Another runs out", "two islands: 4 and 2", {(1, 2), (2, 4)}),
+        ("All links live", "1 island, 6 nodes", set()),
+        ("A redundant link expires", "1 island, 6 nodes", {(1, 2)}),
+        ("A bridge expires", "2 islands, 4 and 2 nodes", {(1, 2), (2, 4)}),
     ]
     for i, (title, below, gone) in enumerate(panels):
         x0, y0 = 22 + 206 * i, 76
@@ -86,7 +86,7 @@ def idea():
         for k, q in enumerate(p):
             body += dot(q, "var(--orange)" if (2, 4) in gone and k > 3 else "var(--blue)")
         body += text(x0 + 88, 262, below, "s m")
-    save("idea.svg", 640, 284, "Links that run out break an island only when no other link holds it together", body)
+    save("idea.svg", 640, 284, "Expiry of a link splits an island only if no other path connects its ends", body)
 
 
 def expiry():
@@ -95,10 +95,10 @@ def expiry():
     spare = [(4, 5), (5, 6), (6, 7)]
     dying = {(4, 5), (1, 2), (2, 3)}
     steps = [
-        ("1. Three links are due", "Orange links run out together."),
-        ("2. Spares go first", "No island can change by that."),
-        ("3. Then the trees are cut", "Three pieces are left."),
-        ("4. The smallest look for a way out", "The largest never has to."),
+        ("1. Three links expire", "Expired links are shown in orange."),
+        ("2. Remove non-tree links", "Connectivity is unchanged."),
+        ("3. Cut tree links", "The tree falls into three parts."),
+        ("4. Search smallest part first", "The last part is not searched."),
     ]
     body = ""
     for i, (title, below) in enumerate(steps):
@@ -122,68 +122,68 @@ def expiry():
         body += "".join(dot(q) for q in p)
         body += text(x0 - 40, y0 + 104, below, "s")
     y = 392
-    body += line((30, y), (62, y), "var(--soft)", 4) + text(72, y + 5, "holds an island together", "s")
-    body += line((262, y), (294, y), "var(--soft)", 2, "2 6") + text(304, y + 5, "spare", "s")
-    body += line((372, y), (404, y), "var(--aqua)", 4) + text(414, y + 5, "spare that takes over", "s")
-    save("expiry.svg", 640, 418, "Links that expire together are removed in four steps", body)
+    body += line((30, y), (62, y), "var(--soft)", 4) + text(72, y + 5, "tree link", "s")
+    body += line((182, y), (214, y), "var(--soft)", 2, "2 6") + text(224, y + 5, "non-tree link", "s")
+    body += line((372, y), (404, y), "var(--aqua)", 4) + text(414, y + 5, "replacement link", "s")
+    save("expiry.svg", 640, 418, "Removal of links that expire together", body)
 
 
 def followers():
-    body = box(20, 100, 150, 86, "Your services", ["link, renew, ask"])
-    body += box(250, 86, 160, 114, "Leader", ["islands in memory", "log on disk", "takes all changes"], "var(--blue)")
-    body += box(470, 24, 150, 94, "Follower", ["same islands,", "same ids"])
-    body += box(470, 170, 150, 94, "Follower", ["can take over", "if the leader dies"])
+    body = box(20, 100, 150, 86, "Clients", ["writes, queries"])
+    body += box(250, 86, 160, 114, "Leader", ["state in memory", "log on disk", "all writes"], "var(--blue)")
+    body += box(470, 24, 150, 94, "Follower", ["identical state,", "serves queries"])
+    body += box(470, 170, 150, 94, "Follower", ["eligible for", "promotion"])
     body += arrow((170, 143), (248, 143), "var(--blue)", 3)
     body += arrow((410, 122), (468, 84)) + arrow((410, 164), (468, 204))
-    body += text(330, 232, "the log, byte for byte", "s m")
-    body += text(20, 292, "Followers answer questions too. With --confirm 1, a change counts only", "s")
-    body += text(20, 312, "once a follower has saved it.", "s")
-    save("followers.svg", 640, 330, "A leader sends its log to followers, which are exact copies", body)
+    body += text(330, 232, "log shipping", "s m")
+    body += text(20, 292, "With --confirm N, a write is acknowledged once N followers", "s")
+    body += text(20, 312, "have persisted it.", "s")
+    save("followers.svg", 640, 330, "The leader ships its log to followers", body)
 
 
 def shards():
     body = ""
     for i in range(3):
         x = 20 + 210 * i
-        body += box(x, 84, 180, 92, f"Shard {i}", ["its own links", "and deadlines"])
+        body += box(x, 84, 180, 92, f"Shard {i}", ["subset of links,", "deadlines"])
         body += arrow((x + 62, 40), (x + 62, 82), "var(--blue)", 7)
         body += arrow((x + 90, 176), (270 + 50 * i, 256), "var(--orange)", 2)
-    body += text(90, 26, "Links and renewals: most of the traffic", "s")
-    body += box(210, 258, 220, 92, "Coordinator", ["the islands of the whole,", "counters, changes"], "var(--orange)")
-    body += text(20, 226, "Only links that hold an", "s") + text(20, 245, "island together", "s")
+    body += text(90, 26, "Link writes and renewals", "s")
+    body += box(210, 258, 220, 92, "Coordinator", ["global islands,", "counters, change feed"], "var(--orange)")
+    body += text(20, 226, "Spanning-forest", "s") + text(20, 245, "changes only", "s")
     body += arrow((560, 304), (432, 304), "var(--blue)", 2)
-    body += text(500, 330, "questions", "s")
-    save("shards.svg", 640, 370, "Shards keep renewals to themselves and tell the coordinator only what holds islands together", body)
+    body += text(500, 330, "queries", "s")
+    save("shards.svg", 640, 370, "Shards send spanning-forest changes to the coordinator", body)
 
 
 def compare():
     """Archipelago against the best other system in each task, from
     bench/RESULTS.txt. Above 1, Archipelago is that many times as good."""
     rows = [
-        ("First answer after a site goes dark", "Redis", 121.0 / 20.4),
-        ("Steps between two people", "FalkorDB", 984 / 203),
-        ("Ask about a group of 50,000", "PostgreSQL, labels", 63.7 / 37.2),
-        ("Links of links", "Redis", 317 / 245),
-        ("Is there a link between these two?", "Redis", 34 / 36),
-        ("New link, safely on disk", "Redis", 182 / 193),
-        ("List 20 direct links", "Redis", 47 / 54),
-        ("Memory, links that expire", "Redis", 77 / 109),
-        ("Small groups, inside one program", "labels by number", 1864525 / 2937311),
-        ("Load 500,000 links", "PostgreSQL", 0.6 / 1.2),
-        ("Memory, links that never expire", "Redis", 16 / 45),
+        ("First answer after 25% of links expire", "Redis", 121.0 / 20.4),
+        ("Shortest path", "FalkorDB", 984 / 203),
+        ("Island query, 50,000 nodes", "PostgreSQL, labels", 63.7 / 37.2),
+        ("Nodes at distance 2", "Redis", 317 / 245),
+        ("Link lookup", "Redis", 34 / 36),
+        ("Durable link insertion", "Redis", 182 / 193),
+        ("List 20 neighbors", "Redis", 47 / 54),
+        ("Memory, expiring links", "Redis", 77 / 109),
+        ("In-process calls, small islands", "labels by number", 1864525 / 2937311),
+        ("Bulk load, 500,000 links", "PostgreSQL", 0.6 / 1.2),
+        ("Memory, non-expiring links", "Redis", 16 / 45),
     ]
     from math import log2
     middle, unit, top, step = 446, 48, 92, 42
     bottom = top + step * len(rows)
-    body = text(20, 32, "Where Archipelago wins and where it loses", "b")
-    body += text(20, 54, "Against the best other system in each task, one client, one 2-core machine", "s")
+    body = text(20, 32, "Archipelago relative to the best alternative per task", "b")
+    body += text(20, 54, "Ratio of latency, time or memory. One client, 2-core machine. Log scale", "s")
     for k in (-2, -1, 1, 2):
         x = middle + unit * k
         body += line((x, top - 12), (x, bottom - 8), "var(--line)", 1)
         body += text(x, bottom + 12, f"{2 ** abs(k)}x", "s m")
     for i, (task, rival, ratio) in enumerate(rows):
         y = top + step * i
-        body += text(20, y + 5, task) + text(20, y + 22, f"best other: {rival}", "s")
+        body += text(20, y + 5, task) + text(20, y + 22, f"vs. {rival}", "s")
         better, long = ratio >= 1, abs(log2(ratio)) * unit
         x = middle if better else middle - long
         color = "var(--blue)" if better else "var(--orange)"
@@ -196,11 +196,11 @@ def compare():
         edge = middle + long + 7 if better else middle - long - 7
         body += text(f"{edge:.1f}", y + 9, value, "" if better else "e")
     body += line((middle, top - 16), (middle, bottom - 4), "var(--soft)", 1.5)
-    body += text(middle, bottom + 12, "same", "s m")
+    body += text(middle, bottom + 12, "1x", "s m")
     y = bottom + 40
-    body += f'<rect x="20" y="{y - 11}" width="12" height="12" rx="2" fill="var(--blue)"/>\n' + text(40, y, "Archipelago is this many times better", "s")
-    body += f'<rect x="330" y="{y - 11}" width="12" height="12" rx="2" fill="var(--orange)"/>\n' + text(350, y, "this many times worse", "s")
-    save("compare.svg", 640, y + 20, "Archipelago is up to 5.9 times better and up to 2.8 times worse than the best other system", body)
+    body += f'<rect x="20" y="{y - 11}" width="12" height="12" rx="2" fill="var(--blue)"/>\n' + text(40, y, "Archipelago better", "s")
+    body += f'<rect x="330" y="{y - 11}" width="12" height="12" rx="2" fill="var(--orange)"/>\n' + text(350, y, "Archipelago worse", "s")
+    save("compare.svg", 640, y + 20, "Archipelago relative to the best alternative per task, from 5.9 times better to 2.8 times worse", body)
 
 
 if __name__ == "__main__":
