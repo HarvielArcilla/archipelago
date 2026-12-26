@@ -63,7 +63,7 @@ impl Total for [i64; 4] {
 
 /// Hashes the engine's own ids, which callers do not choose.
 #[derive(Default)]
-struct IdHasher(u64);
+pub(crate) struct IdHasher(u64);
 impl Hasher for IdHasher {
     fn finish(&self) -> u64 {
         self.0
@@ -80,7 +80,7 @@ impl Hasher for IdHasher {
         self.0 = x ^ (x >> 32);
     }
 }
-type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub(crate) type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
 
 /// A map from entries to numbers, where zero means absent.
 pub(crate) trait Table: Default {

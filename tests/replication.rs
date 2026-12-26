@@ -904,6 +904,9 @@ fn shards_and_coordinators_fail_over() {
     assert_eq!(twin.ask(&format!("COORDINATOR {d}")), "+OK");
     wait("the new coordinator", || spare.info("shards_complete") == "1");
     assert_eq!(twin.ask("LINK k30 k31"), ":1");
+    // Neither has every link, so neither may answer this.
+    assert!(twin.ask("NEAR k30 1 100").starts_with("-ERR no server"));
+    assert!(spare.ask("NEAR k30 1 100").starts_with("-ERR no server"));
     assert_eq!(spare.ask("ISLAND k50"), spare.ask("ISLAND k0"));
     assert!(spare.ask("ISLAND k0").contains("size :51 flagged :3"));
     drop((spare, twin));

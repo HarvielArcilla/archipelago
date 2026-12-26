@@ -16,6 +16,7 @@ use crate::tour::{arc, Block, Dense, Sparse, Table, Total, Tours, ARC, SPARE, TR
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::AtomicU64;
 
 /// How many counters every vertex has.
 pub(crate) const COUNTERS: usize = 4;
@@ -45,31 +46,77 @@ pub enum Change {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-enum Kind {
+pub(crate) enum Kind {
     #[default]
     Absent,
+    /// Remembered, but connects nothing, since it has a hub at an end.
+    Idle,
     Spare,
     Tree,
 }
 
+/// Everything there is to know about a link, once. The links at a vertex are its
+/// spares, in one list per level, and the rest, in one list. So a link needs
+/// room for only one list per end. Lean: lists_cover_links.
+///
 /// Edge numbers in lists are one higher than the edge, so that zero is "none".
-#[derive(Clone, Copy, Default)]
-struct Edge {
-    ends: [u32; 2],
-    /// A spare edge is in one list per end: the end's spares of this level.
+#[derive(Default)]
+pub(crate) struct Edge {
+    pub ends: [u32; 2],
     next: [u32; 2],
     prev: [u32; 2],
+    /// The link is alive while the clock is below this. Atomic so that clients
+    /// can renew links at the same time. Lean: renew_comm.
+    pub deadline: AtomicU64,
+    /// Distinguishes links that reuse a number.
+    pub generation: u32,
     level: u8,
-    kind: Kind,
+    pub kind: Kind,
 }
 
 impl Edge {
     fn side(&self, v: u32) -> usize {
         (self.ends[0] != v) as usize
     }
-    fn other(&self, v: u32) -> u32 {
+    pub fn other(&self, v: u32) -> u32 {
         self.ends[0] ^ self.ends[1] ^ v
     }
+}
+
+/// Puts `e` first in the lists of its ends, and tells which were empty.
+fn enlist(first: &mut impl Table, edges: &mut [Edge], e: u32) -> [bool; 2] {
+    let ends = edges[e as usize].ends;
+    [0, 1].map(|side| {
+        let v = ends[side];
+        let next = first.get(v);
+        edges[e as usize].next[side] = next;
+        edges[e as usize].prev[side] = 0;
+        if let Some(n) = next.checked_sub(1) {
+            let n = &mut edges[n as usize];
+            n.prev[n.side(v)] = e + 1;
+        }
+        first.set(v, e + 1);
+        next == 0
+    })
+}
+
+/// Takes `e` out of the lists of its ends, and tells which are empty now.
+fn delist(first: &mut impl Table, edges: &mut [Edge], e: u32) -> [bool; 2] {
+    let Edge { ends, next, prev, .. } = edges[e as usize];
+    [0, 1].map(|side| {
+        let (v, next, prev) = (ends[side], next[side], prev[side]);
+        if let Some(n) = next.checked_sub(1) {
+            let n = &mut edges[n as usize];
+            n.prev[n.side(v)] = prev;
+        }
+        if let Some(p) = prev.checked_sub(1) {
+            let p = &mut edges[p as usize];
+            p.next[p.side(v)] = next;
+        } else {
+            first.set(v, next);
+        }
+        next == 0 && prev == 0
+    })
 }
 
 /// `F_i` and the spare edges of level `i`.
@@ -101,38 +148,16 @@ impl<T: Total, P: Table> Level<T, P> {
     }
 
     fn add_spare(&mut self, edges: &mut [Edge], e: u32) {
-        for side in 0..2 {
-            let v = edges[e as usize].ends[side];
-            let first = self.spares.get(v);
-            edges[e as usize].next[side] = first;
-            edges[e as usize].prev[side] = 0;
-            if first == 0 {
-                self.tours.set_mark(v, true);
-            } else {
-                let f = &mut edges[first as usize - 1];
-                f.prev[f.side(v)] = e + 1;
-            }
-            self.spares.set(v, e + 1);
+        let new = enlist(&mut self.spares, edges, e);
+        for (v, _) in edges[e as usize].ends.into_iter().zip(new).filter(|x| x.1) {
+            self.tours.set_mark(v, true);
         }
     }
 
     fn remove_spare(&mut self, edges: &mut [Edge], e: u32) {
-        let edge = edges[e as usize];
-        for side in 0..2 {
-            let (v, next, prev) = (edge.ends[side], edge.next[side], edge.prev[side]);
-            if next != 0 {
-                let n = &mut edges[next as usize - 1];
-                n.prev[n.side(v)] = prev;
-            }
-            if prev != 0 {
-                let p = &mut edges[prev as usize - 1];
-                p.next[p.side(v)] = next;
-            } else {
-                self.spares.set(v, next);
-                if next == 0 {
-                    self.tours.set_mark(v, false);
-                }
-            }
+        let gone = delist(&mut self.spares, edges, e);
+        for (v, _) in edges[e as usize].ends.into_iter().zip(gone).filter(|x| x.1) {
+            self.tours.set_mark(v, false);
         }
     }
 
@@ -225,6 +250,8 @@ pub(crate) struct Graph {
     alive: usize,
     next_name: u64,
     edges: Vec<Edge>,
+    /// The first edge at each vertex that is no spare.
+    rest: Dense,
     islands: usize,
     /// The next tag for a part of a tree. See [`rejoin`](Self::rejoin).
     next_tag: u64,
@@ -269,6 +296,7 @@ impl Graph {
             alive: 0,
             next_name: 1,
             edges: Vec::new(),
+            rest: Dense::default(),
             islands: 0,
             next_tag: 1 << 63,
             glance: glance as u64,
@@ -295,11 +323,6 @@ impl Graph {
     /// The ends of every tree edge.
     pub fn forest(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
         self.edges.iter().filter(|e| e.kind == Kind::Tree).map(|e| e.ends)
-    }
-
-    /// Whether edge `e` is in the graph and holds an island together.
-    pub fn is_tree(&self, e: u32) -> bool {
-        self.edges.get(e as usize).is_some_and(|e| e.kind == Kind::Tree)
     }
 
     pub fn holds(&self, v: u32) -> bool {
@@ -362,20 +385,63 @@ impl Graph {
         self.next_name
     }
 
-    fn set_edge(&mut self, e: u32, edge: Edge) {
-        if self.edges.len() <= e as usize {
-            self.edges.resize(e as usize + 1, Edge::default());
-        }
-        self.edges[e as usize] = edge;
+    /// Every edge there has been, by number.
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
     }
 
-    /// Adds edge `e`, which must be new. `ends` are in increasing order.
-    pub fn insert(&mut self, e: u32, ends: [u32; 2]) -> Option<Change> {
-        self.set_edge(e, Edge { ends, kind: Kind::Spare, ..Edge::default() });
+    /// Records edge `e`, which must be a number no longer in use or the next new
+    /// one. It has to become [`idle`](Self::idle) or be [inserted](Self::insert).
+    pub fn record(&mut self, e: u32, ends: [u32; 2], deadline: u64) {
+        let mut edge = Edge { ends, deadline: AtomicU64::new(deadline), ..Edge::default() };
+        if let Some(old) = self.edges.get_mut(e as usize) {
+            debug_assert_eq!(old.kind, Kind::Absent);
+            edge.generation = old.generation.wrapping_add(1);
+            *old = edge;
+        } else {
+            debug_assert_eq!(self.edges.len(), e as usize);
+            self.edges.push(edge);
+        }
+    }
+
+    /// Lists an absent edge without connecting anything.
+    pub fn idle(&mut self, e: u32) {
+        self.edges[e as usize].kind = Kind::Idle;
+        enlist(&mut self.rest, &mut self.edges, e);
+    }
+
+    /// Makes an idle edge absent.
+    pub fn drop_idle(&mut self, e: u32) {
+        debug_assert_eq!(self.edges[e as usize].kind, Kind::Idle);
+        self.edges[e as usize].kind = Kind::Absent;
+        delist(&mut self.rest, &mut self.edges, e);
+    }
+
+    /// The edges at `v`, in no particular order. Lean: lists_cover_links.
+    pub fn edges_at(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
+        let spares = self.upper.iter().map(move |l| l.spares.get(v));
+        let firsts = [self.rest.get(v), self.base.spares.get(v)].into_iter().chain(spares);
+        firsts.flat_map(move |mut next| {
+            std::iter::from_fn(move || {
+                let e = next.checked_sub(1)?;
+                let edge = &self.edges[e as usize];
+                next = edge.next[edge.side(v)];
+                Some(e)
+            })
+        })
+    }
+
+    /// Connects the ends of a recorded edge that is in no list. The ends are in
+    /// increasing order.
+    pub fn insert(&mut self, e: u32) -> Option<Change> {
+        // It may have been here before, and got to a higher level.
+        self.edges[e as usize].level = 0;
+        let ends = self.edges[e as usize].ends;
         self.savings = self.savings.saturating_add(self.glance);
         let [u, v] = ends;
         let (ru, rv) = (self.root(u), self.root(v));
         if ru == rv {
+            self.edges[e as usize].kind = Kind::Spare;
             self.base.add_spare(&mut self.edges, e); // Lean: add_inside
             return None;
         }
@@ -384,6 +450,7 @@ impl Graph {
         let (kept, absorbed) = if rank(ru) > rank(rv) { (ru, rv) } else { (rv, ru) };
         let (kept, absorbed) = (self.name(kept), self.name(absorbed));
         self.edges[e as usize].kind = Kind::Tree;
+        enlist(&mut self.rest, &mut self.edges, e);
         self.tell(true, e);
         let root = self.base.tours.link(u, v, e, true); // Lean: add_across
         self.base.tours.set_tag(root, kept.0);
@@ -397,7 +464,7 @@ impl Graph {
         }
     }
 
-    /// Removes edge `e`, which must be present.
+    /// Removes edge `e`, which must be a spare or a tree edge.
     pub fn remove(&mut self, e: u32) -> Option<Change> {
         let Edge { ends: [u, v], kind, level, .. } = self.edges[e as usize];
         let level = level as usize;
@@ -409,6 +476,7 @@ impl Graph {
             return None;
         }
         debug_assert_eq!(kind, Kind::Tree);
+        delist(&mut self.rest, &mut self.edges, e);
         self.tell(false, e);
         let name = self.name(self.root(u));
         for i in 0..=level {
@@ -439,7 +507,7 @@ impl Graph {
         }
     }
 
-    /// Removes any number of edges at once, all of which must be present. The
+    /// Removes any number of edges at once, none idle or absent. The
     /// result depends only on the graph and the edges, not on their order: of
     /// each island's parts, the largest keeps the name, and of equal ones that
     /// with the lowest end of a removed edge.
@@ -456,6 +524,7 @@ impl Graph {
             let Edge { ends: [u, v], kind, level, .. } = self.edges[e as usize];
             self.edges[e as usize].kind = Kind::Absent;
             if kind == Kind::Tree {
+                delist(&mut self.rest, &mut self.edges, e);
                 self.tell(false, e);
                 trees.push(e);
             } else {
@@ -683,6 +752,7 @@ impl Graph {
     /// Turns level-`i` edge `e`, no longer in any list, into a tree edge.
     fn join(&mut self, e: u32, i: usize) {
         self.edges[e as usize].kind = Kind::Tree;
+        enlist(&mut self.rest, &mut self.edges, e);
         self.tell(true, e);
         let [a, b] = self.edges[e as usize].ends;
         for j in 0..=i {
@@ -695,12 +765,13 @@ impl Graph {
     }
 
     /// Builds a graph at once, in time linear in its size apart from sorting
-    /// out islands. `names` are as from [`names`](Self::names).
+    /// out islands. `names` are as from [`names`](Self::names), and `links` come
+    /// with their deadlines and whether they connect anything.
     pub fn build(
         glance: usize,
         alive: usize,
         counts: &[Counts],
-        links: &[(u32, [u32; 2])],
+        links: Vec<([u32; 2], u64, bool)>,
         names: &[(u32, IslandId)],
         next_name: u64,
     ) -> Self {
@@ -715,15 +786,22 @@ impl Graph {
         }
         // The edges at each vertex, in one array.
         let mut end = vec![0u32; n + 1];
-        links.iter().flat_map(|l| l.1).for_each(|v| end[v as usize + 1] += 1);
+        let active = |l: &&([u32; 2], u64, bool)| l.2;
+        links.iter().filter(active).flat_map(|l| l.0).for_each(|v| end[v as usize + 1] += 1);
         (1..=n).for_each(|i| end[i] += end[i - 1]);
         let mut next = end.clone();
-        let mut around = vec![0u32; 2 * links.len()];
-        for (i, (e, ends)) in links.iter().enumerate() {
-            g.set_edge(*e, Edge { ends: *ends, kind: Kind::Spare, ..Edge::default() });
+        let mut around = vec![0u32; end[n] as usize];
+        g.edges.reserve(links.len());
+        for (e, (ends, deadline, active)) in (0..).zip(links) {
+            g.record(e, ends, deadline);
+            if !active {
+                g.idle(e);
+                continue;
+            }
+            g.edges[e as usize].kind = Kind::Spare;
             for v in ends {
-                let at = &mut end[*v as usize];
-                around[*at as usize] = i as u32;
+                let at = &mut end[v as usize];
+                around[*at as usize] = e;
                 *at += 1;
             }
         }
@@ -745,9 +823,9 @@ impl Graph {
                     }
                     continue;
                 }
-                let (e, ends) = links[around[*at as usize] as usize];
+                let e = around[*at as usize];
                 *at += 1;
-                let w = ends[0] ^ ends[1] ^ v;
+                let w = g.edges[e as usize].other(v);
                 if !seen[w as usize] {
                     seen[w as usize] = true;
                     g.edges[e as usize].kind = Kind::Tree;
@@ -759,9 +837,11 @@ impl Graph {
             let root = g.base.tours.build(&walk);
             g.base.tours.set_tag(root, name.0);
         }
-        for (e, _) in links {
-            if g.edges[*e as usize].kind == Kind::Spare {
-                g.base.add_spare(&mut g.edges, *e);
+        for e in 0..g.edges.len() as u32 {
+            match g.edges[e as usize].kind {
+                Kind::Spare => g.base.add_spare(&mut g.edges, e),
+                Kind::Tree => _ = enlist(&mut g.rest, &mut g.edges, e),
+                _ => {}
             }
         }
         g
@@ -778,6 +858,19 @@ impl Graph {
         assert_eq!(held, self.alive);
         assert_eq!(present, self.alive - self.islands, "F_0 is not a spanning forest");
         assert!(trees >= present);
+        let mut listed = 0;
+        for v in 0..self.vertices {
+            let (mut e, mut prev) = (self.rest.get(v), 0);
+            while e != 0 {
+                let edge = &self.edges[e as usize - 1];
+                assert!(matches!(edge.kind, Kind::Tree | Kind::Idle) && edge.ends.contains(&v));
+                assert_eq!(edge.prev[edge.side(v)], prev);
+                (prev, listed) = (e, listed + 1);
+                e = edge.next[edge.side(v)];
+            }
+        }
+        let rest = self.edges.iter().filter(|e| matches!(e.kind, Kind::Tree | Kind::Idle));
+        assert_eq!(listed, 2 * rest.count(), "an edge is not listed at both ends");
     }
 
     fn check_level<T: Total, P: Table>(&self, l: &Level<T, P>, i: usize) -> usize {

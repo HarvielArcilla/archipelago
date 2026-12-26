@@ -160,16 +160,17 @@ def compare():
     """Archipelago against the best other system in each task, from
     bench/RESULTS.txt. Above 1, Archipelago is that many times as good."""
     rows = [
-        ("Steps between two people", "FalkorDB", 858 / 144),
-        ("First answer after a site goes dark", "Redis", 159.4 / 34.1),
-        ("Ask about a group of 50,000", "PostgreSQL, labels", 78.3 / 36.5),
-        ("Is there a link between these two?", "Redis", 41 / 35),
-        ("New link, safely on disk", "PostgreSQL", 192 / 173),
-        ("List 20 direct links", "Redis", 48 / 50),
-        ("Small groups, inside one program", "labels by number", 2149967 / 2793812),
-        ("Load 500,000 links", "PostgreSQL", 0.8 / 1.4),
-        ("Links of links", "PostgreSQL", 341 / 1247),
-        ("Memory for 500,000 links", "Redis", 16 / 70),
+        ("First answer after a site goes dark", "Redis", 121.0 / 20.4),
+        ("Steps between two people", "FalkorDB", 984 / 203),
+        ("Ask about a group of 50,000", "PostgreSQL, labels", 63.7 / 37.2),
+        ("Links of links", "Redis", 317 / 245),
+        ("Is there a link between these two?", "Redis", 34 / 36),
+        ("New link, safely on disk", "Redis", 182 / 193),
+        ("List 20 direct links", "Redis", 47 / 54),
+        ("Memory, links that expire", "Redis", 77 / 109),
+        ("Small groups, inside one program", "labels by number", 1864525 / 2937311),
+        ("Load 500,000 links", "PostgreSQL", 0.6 / 1.2),
+        ("Memory, links that never expire", "Redis", 16 / 45),
     ]
     from math import log2
     middle, unit, top, step = 446, 48, 92, 42
@@ -199,7 +200,7 @@ def compare():
     y = bottom + 40
     body += f'<rect x="20" y="{y - 11}" width="12" height="12" rx="2" fill="var(--blue)"/>\n' + text(40, y, "Archipelago is this many times better", "s")
     body += f'<rect x="330" y="{y - 11}" width="12" height="12" rx="2" fill="var(--orange)"/>\n' + text(350, y, "this many times worse", "s")
-    save("compare.svg", 640, y + 20, "Archipelago is up to 6 times better and up to 4.4 times worse than the best other system", body)
+    save("compare.svg", 640, y + 20, "Archipelago is up to 5.9 times better and up to 2.8 times worse than the best other system", body)
 
 
 if __name__ == "__main__":

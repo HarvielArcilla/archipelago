@@ -90,7 +90,7 @@ pub enum Error {
     /// There are as many things or links as one database can hold: about a
     /// billion things or half a billion links.
     Full,
-    /// No path was found within the limit.
+    /// An answer takes looking at more links than the limit.
     TooFar,
     /// The key is longer than [`MAX_KEY`].
     KeyTooLong,
@@ -107,7 +107,7 @@ impl std::fmt::Display for Error {
             Error::ZeroLifetime => write!(f, "a lifetime must be at least one millisecond"),
             Error::NoSuchCounter(c) => write!(f, "no counter is named {c:?}"),
             Error::TooLarge => write!(f, "the total would be too large"),
-            Error::TooFar => write!(f, "no path found within the limit"),
+            Error::TooFar => write!(f, "that takes looking at more links than the limit"),
             Error::Full => write!(f, "the database is full"),
             Error::KeyTooLong => write!(f, "a key can have at most {MAX_KEY} bytes"),
             Error::Options(why) => write!(f, "{why}"),
@@ -616,6 +616,15 @@ impl Archipelago {
             engine::Path::Unconnected => Ok(Vec::new()),
             engine::Path::GaveUp => Err(Error::TooFar),
         }
+    }
+
+    /// Everything within `steps` links of `key`, nearest first, with the number of
+    /// steps. Links of a hub do not count. Fails if it takes looking at more than
+    /// `limit` links.
+    pub fn near(&self, key: &str, steps: u32, limit: usize) -> Result<Vec<(&str, u32)>, Error> {
+        let Some(v) = self.keys.get(key) else { return Ok(Vec::new()) };
+        let near = self.engine.near(v, steps, limit).ok_or(Error::TooFar)?;
+        Ok(near.into_iter().map(|(w, steps)| (self.keys.name(w), steps)).collect())
     }
 
     /// Whether `key` has too many links to connect anything.

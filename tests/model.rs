@@ -117,23 +117,24 @@ impl Model {
         self.known.extend(self.counts.keys());
     }
 
-    /// The length of a shortest path, by the plainest search there is.
-    fn distance(&self, a: usize, b: usize) -> Option<usize> {
-        let mut reached = BTreeSet::from([a]);
-        for steps in 0..=self.known.len() {
-            if reached.contains(&b) {
-                return Some(steps);
-            }
+    /// How many links away everything within `steps` of `a` is, by the plainest
+    /// search there is.
+    fn reached(&self, a: usize, steps: usize) -> BTreeMap<usize, usize> {
+        let mut reached = BTreeMap::from([(a, 0)]);
+        for step in 1..=steps {
             let links =
                 self.links.keys().filter(|k| [k.0, k.1].iter().all(|v| !self.hubs.contains(v)));
             let next: Vec<usize> = links
                 .flat_map(|&(x, y)| [(x, y), (y, x)])
-                .filter(|(x, _)| reached.contains(x))
+                .filter(|(x, y)| reached.contains_key(x) && !reached.contains_key(y))
                 .map(|(_, y)| y)
                 .collect();
-            reached.extend(next);
+            if next.is_empty() {
+                break;
+            }
+            next.into_iter().for_each(|y| _ = reached.insert(y, step));
         }
-        None
+        reached
     }
 
     /// As `islands`, for larger graphs.
@@ -217,6 +218,7 @@ fn compare(db: &Archipelago, model: &Model, n: usize, what: &str) -> Seen {
         if !model.known.contains(&v) {
             assert!(db.island(&key).is_none());
             assert!(db.links(&key).next().is_none() && db.path(&key, &key, 9).unwrap().is_empty());
+            assert!(db.near(&key, 3, 9).unwrap().is_empty());
             continue;
         }
         let ms =
@@ -229,11 +231,28 @@ fn compare(db: &Archipelago, model: &Model, n: usize, what: &str) -> Seen {
 
         let path = db.path(&key, &other, usize::MAX).unwrap();
         let known = model.known.contains(&((v * 7 + 3) % n));
-        let want = model.distance(v, (v * 7 + 3) % n).filter(|_| known);
+        let reached = model.reached(v, usize::MAX);
+        let want = reached.get(&((v * 7 + 3) % n)).copied().filter(|_| known);
         assert_eq!(path.len().checked_sub(1), want, "{what}: {path:?}");
         if want.is_some() {
             assert_eq!((path[0], path[path.len() - 1]), (&key[..], &other[..]));
             assert!(path.windows(2).all(|w| db.linked(w[0], w[1])));
+        }
+
+        // Everything within a few steps: each thing once, nearest first, and
+        // exactly those that a plain search finds.
+        let steps = v as u32 % 5;
+        let near = db.near(&key, steps, usize::MAX).unwrap();
+        assert!(near.is_sorted_by_key(|x| x.1), "{what}");
+        let mut got: Vec<_> = near.iter().map(|x| (x.0.to_owned(), x.1 as usize)).collect();
+        got.sort();
+        let within = reached.iter().filter(|x| (1..=steps as usize).contains(x.1));
+        let mut want: Vec<_> = within.map(|(&w, &d)| (name(w), d)).collect();
+        want.sort();
+        assert_eq!(got, want, "{what}");
+        if !near.is_empty() {
+            let looked = |limit| db.near(&key, steps, limit).is_ok();
+            assert!(!looked(near.len() - 1), "{what}: it cannot have seen them all");
         }
     }
     seen

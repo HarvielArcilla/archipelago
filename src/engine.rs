@@ -5,37 +5,15 @@
 //! same order give the same islands, identifiers included. Recovery relies on
 //! that. Nothing here reads a real clock.
 
-use crate::graph::{Change, Counts, Graph, IslandId, COUNTERS};
+use crate::graph::{Change, Counts, Edge, Graph, IslandId, Kind, COUNTERS};
 use crate::index::Index;
 use crate::timers::{Timer, Timers};
+use crate::tour::IdMap;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// A deadline that never comes.
 pub(crate) const FOREVER: u64 = u64::MAX;
-
-/// A link is in one list per end, of all links there. Numbers in lists are one
-/// higher than the link, so that zero is "none".
-struct Link {
-    ends: [u32; 2],
-    next: [u32; 2],
-    prev: [u32; 2],
-    /// Distinguishes links that reuse a slot in `links`.
-    generation: u32,
-    alive: bool,
-}
-
-impl Link {
-    fn side(&self, v: u32) -> usize {
-        (self.ends[0] != v) as usize
-    }
-}
-
-/// The links at a vertex.
-#[derive(Clone, Copy, Default)]
-struct Around {
-    first: u32,
-    count: u32,
-}
 
 /// The answer to a search for a path.
 pub(crate) enum Path {
@@ -45,10 +23,11 @@ pub(crate) enum Path {
 }
 
 pub(crate) struct Engine {
+    /// Holds all there is to know about each link.
     graph: Graph,
-    links: Vec<Link>,
+    /// Link numbers to use again.
     free: Vec<u32>,
-    /// Finds links by their ends, and holds their deadlines.
+    /// Finds links by their ends.
     index: Index,
     /// One entry per link with a lifetime, due no later than its deadline.
     /// Renewals leave it alone. Lean: sweep_is_exact.
@@ -58,7 +37,8 @@ pub(crate) struct Engine {
     rung: [Vec<Timer>; 2],
     clock: u64,
     hub_limit: Option<u32>,
-    around: Vec<Around>,
+    /// How many links each vertex has.
+    degree: Vec<u32>,
     /// Kept only when there is a hub limit.
     hubs: Vec<bool>,
     /// Vertices forgotten since the last [`take_forgotten`](Self::take_forgotten).
@@ -87,14 +67,13 @@ impl Engine {
     pub fn new(hub_limit: Option<u32>, glance: usize) -> Self {
         Engine {
             graph: Graph::new(glance),
-            links: Vec::new(),
             free: Vec::new(),
             index: Index::new(),
             timers: Timers::new(0),
             rung: Default::default(),
             clock: 0,
             hub_limit,
-            around: Vec::new(),
+            degree: Vec::new(),
             hubs: Vec::new(),
             forgotten: Vec::new(),
             magnitude: Default::default(),
@@ -121,9 +100,23 @@ impl Engine {
         self.hubs.get(v as usize).copied().unwrap_or(false)
     }
 
+    fn edge(&self, l: u32) -> &Edge {
+        &self.graph.edges()[l as usize]
+    }
+
+    fn find(&self, ends: [u32; 2]) -> Option<u32> {
+        self.index.get(ends, |l| self.edge(l).ends)
+    }
+
+    /// Takes a link out of the index, and returns its number.
+    fn unindex(&mut self, ends: [u32; 2]) -> Option<u32> {
+        let edges = self.graph.edges();
+        self.index.remove(ends, |l| edges[l as usize].ends)
+    }
+
     /// The deadline of the link between `u` and `v`, if there is one.
     pub fn deadline(&self, u: u32, v: u32) -> Option<u64> {
-        self.index.deadline(sorted(u, v))
+        self.find(sorted(u, v)).map(|l| self.edge(l).deadline.load(Relaxed))
     }
 
     /// Extends the link between `u` and `v`. A deadline never moves closer, so
@@ -131,14 +124,15 @@ impl Engine {
     /// no such link; otherwise whether the deadline moved.
     /// Lean: renew_keeps_islands, renew_comm, renew_idem.
     pub fn renew(&self, u: u32, v: u32, deadline: u64) -> Option<bool> {
-        self.index.renew(sorted(u, v), deadline)
+        let edge = self.edge(self.find(sorted(u, v))?);
+        Some(edge.deadline.fetch_max(deadline, Relaxed) < deadline)
     }
 
     /// Adds `v`, which must be absent. The same operation has to give it a link
     /// or a count, or else it stays without being of use.
     pub fn add_vertex(&mut self, v: u32) {
-        let n = self.around.len().max(v as usize + 1);
-        self.around.resize(n, Around::default());
+        let n = self.degree.len().max(v as usize + 1);
+        self.degree.resize(n, 0);
         if self.hub_limit.is_some() {
             self.hubs.resize(n, false);
         }
@@ -147,7 +141,7 @@ impl Engine {
 
     /// Forgets `v` if it has neither links nor counts.
     fn tidy(&mut self, v: u32) {
-        if self.around[v as usize].count == 0
+        if self.degree[v as usize] == 0
             && self.graph.holds(v)
             && self.graph.counts(v) == Counts::default()
         {
@@ -160,24 +154,41 @@ impl Engine {
         self.forgotten.pop()
     }
 
-    /// The links at `v`, in no particular order.
-    fn links_at(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
-        let mut next = self.around[v as usize].first;
-        std::iter::from_fn(move || {
-            let l = next.checked_sub(1)?;
-            let link = &self.links[l as usize];
-            next = link.next[link.side(v)];
-            Some(l)
+    /// Whatever `v` is linked to directly, and until when.
+    pub fn neighbors(&self, v: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.graph.edges_at(v).map(move |l| {
+            let edge = self.edge(l);
+            (edge.other(v), edge.deadline.load(Relaxed))
         })
     }
 
-    /// Whatever `v` is linked to directly, and until when.
-    pub fn neighbors(&self, v: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
-        self.links_at(v).map(move |l| {
-            let ends = self.links[l as usize].ends;
-            let until = self.index.deadline(ends).expect("a live link is in the index");
-            (ends[0] ^ ends[1] ^ v, until)
-        })
+    /// Everything within `steps` links of `v` that connect something, with the
+    /// number of steps, nearest first. `None` if that takes looking at more than
+    /// `limit` links. Lean: near_is_exact, near_can_stop.
+    pub fn near(&self, v: u32, steps: u32, limit: usize) -> Option<Vec<(u32, u32)>> {
+        let mut seen: IdMap<u32, ()> = IdMap::default();
+        seen.insert(v, ());
+        let mut found = Vec::new();
+        let mut edge = vec![v];
+        let mut left = limit;
+        for step in 1..=steps {
+            let first = found.len();
+            for x in std::mem::take(&mut edge) {
+                for l in self.graph.edges_at(x) {
+                    left = left.checked_sub(1)?;
+                    let link = self.edge(l);
+                    let y = link.other(x);
+                    if link.kind != Kind::Idle && seen.insert(y, ()).is_none() {
+                        found.push((y, step));
+                    }
+                }
+            }
+            if found.len() == first {
+                break;
+            }
+            edge.extend(found[first..].iter().map(|f| f.0));
+        }
+        Some(found)
     }
 
     /// A shortest path from `u` to `v` that avoids hubs. Searches from both ends
@@ -199,13 +210,12 @@ impl Engine {
             let side = (edge[1].len() < edge[0].len()) as usize;
             let mut next = Vec::new();
             for x in std::mem::take(&mut edge[side]) {
-                for l in self.links_at(x) {
+                for l in self.graph.edges_at(x) {
                     if left == 0 {
                         return Path::GaveUp;
                     }
                     left -= 1;
-                    let ends = self.links[l as usize].ends;
-                    let y = ends[0] ^ ends[1] ^ x;
+                    let y = self.edge(l).other(x);
                     if self.is_hub(y) || from[side].contains_key(&y) {
                         continue;
                     }
@@ -234,39 +244,6 @@ impl Engine {
         }
     }
 
-    /// Puts link `l` in the lists of its ends.
-    fn attach(&mut self, l: u32) {
-        for side in 0..2 {
-            let v = self.links[l as usize].ends[side];
-            let around = &mut self.around[v as usize];
-            around.count += 1;
-            let first = std::mem::replace(&mut around.first, l + 1);
-            if let Some(f) = first.checked_sub(1) {
-                let f = &mut self.links[f as usize];
-                f.prev[f.side(v)] = l + 1;
-            }
-            self.links[l as usize].next[side] = first;
-        }
-    }
-
-    fn detach(&mut self, l: u32) {
-        let Link { ends, next, prev, .. } = self.links[l as usize];
-        for side in 0..2 {
-            let v = ends[side];
-            self.around[v as usize].count -= 1;
-            if let Some(n) = next[side].checked_sub(1) {
-                let n = &mut self.links[n as usize];
-                n.prev[n.side(v)] = prev[side];
-            }
-            if let Some(p) = prev[side].checked_sub(1) {
-                let p = &mut self.links[p as usize];
-                p.next[p.side(v)] = next[side];
-            } else {
-                self.around[v as usize].first = next[side];
-            }
-        }
-    }
-
     /// Adds the link, or extends it.
     pub fn link(&mut self, u: u32, v: u32, deadline: u64, out: &mut Vec<Change>) {
         debug_assert!(deadline > self.clock);
@@ -274,41 +251,32 @@ impl Engine {
             return;
         }
         let ends = sorted(u, v);
-        let mut link = Link { ends, next: [0; 2], prev: [0; 2], generation: 0, alive: true };
-        let l = if let Some(l) = self.free.pop() {
-            link.generation = self.links[l as usize].generation;
-            l
-        } else {
-            self.links.len() as u32
-        };
-        self.index.insert(ends, l, deadline);
+        let l = self.free.pop().unwrap_or(self.graph.edges().len() as u32);
+        self.graph.record(l, ends, deadline);
+        self.index.insert(ends, l);
         if deadline != FOREVER {
-            self.arm(Timer { due: deadline, link: l, generation: link.generation });
+            self.arm(Timer { link: l, generation: self.edge(l).generation }, deadline);
         }
-        if l as usize == self.links.len() {
-            self.links.push(link);
-        } else {
-            self.links[l as usize] = link;
-        }
-        self.attach(l);
+        ends.iter().for_each(|&x| self.degree[x as usize] += 1);
         let Some(limit) = self.hub_limit else {
-            out.extend(self.graph.insert(l, ends));
+            out.extend(self.graph.insert(l));
             return;
         };
-        let crossing = |e: &Self, x: u32| !e.hubs[x as usize] && e.around[x as usize].count > limit;
+        let crossing = |e: &Self, x: u32| !e.hubs[x as usize] && e.degree[x as usize] > limit;
         if !ends.iter().any(|&x| self.hubs[x as usize] || crossing(self, x)) {
-            out.extend(self.graph.insert(l, ends));
+            out.extend(self.graph.insert(l));
             return;
         }
+        self.graph.idle(l);
         for x in ends {
             if crossing(self, x) {
-                self.retire(x, l, out);
+                self.retire(x, out);
             }
         }
     }
 
     pub fn unlink(&mut self, u: u32, v: u32, out: &mut Vec<Change>) -> bool {
-        let link = self.index.remove(sorted(u, v));
+        let link = self.unindex(sorted(u, v));
         link.is_some_and(|l| {
             self.drop_links(&[l], out);
             true
@@ -320,56 +288,56 @@ impl Engine {
         if self.hub_limit.is_none() {
             self.graph.remove_all(dead, out);
         } else {
-            let active = |l: &u32| !self.links[*l as usize].ends.iter().any(|&x| self.is_hub(x));
-            let active: Vec<u32> = dead.iter().copied().filter(active).collect();
+            let idle = |l: &u32| self.edge(*l).kind == Kind::Idle;
+            let (idle, active): (Vec<u32>, Vec<u32>) = dead.iter().partition(|l| idle(l));
+            idle.into_iter().for_each(|l| self.graph.drop_idle(l));
             self.graph.remove_all(&active, out);
         }
         for &l in dead {
-            self.detach(l);
-            let link = &mut self.links[l as usize];
-            link.alive = false;
-            link.generation = link.generation.wrapping_add(1);
+            for x in self.edge(l).ends {
+                self.degree[x as usize] -= 1;
+            }
             self.free.push(l);
         }
         if let Some(limit) = self.hub_limit {
             // Coming back at half the limit means a vertex on the edge cannot
             // make every update pay for all its links.
             // Lean: hub_flips_are_paid_for.
-            let ends = dead.iter().flat_map(|&l| self.links[l as usize].ends);
-            let mut back: Vec<u32> = ends
-                .filter(|&x| self.is_hub(x) && self.around[x as usize].count <= limit / 2)
-                .collect();
+            let ends = dead.iter().flat_map(|&l| self.edge(l).ends);
+            let mut back: Vec<u32> =
+                ends.filter(|&x| self.is_hub(x) && self.degree[x as usize] <= limit / 2).collect();
             back.sort_unstable();
             back.dedup();
             for x in back {
                 self.hubs[x as usize] = false;
                 for m in self.active_around(x) {
-                    out.extend(self.graph.insert(m, self.links[m as usize].ends));
+                    self.graph.drop_idle(m);
+                    out.extend(self.graph.insert(m));
                 }
             }
         }
         for &l in dead {
-            let ends = self.links[l as usize].ends;
-            ends.iter().for_each(|&x| self.tidy(x));
+            self.edge(l).ends.into_iter().for_each(|x| self.tidy(x));
         }
     }
 
-    /// Makes `x` a hub: its links are remembered but connect nothing. `new` is
-    /// the link that caused it and is not in the graph yet.
-    fn retire(&mut self, x: u32, new: u32, out: &mut Vec<Change>) {
+    /// Makes `x` a hub: its links are remembered but connect nothing.
+    fn retire(&mut self, x: u32, out: &mut Vec<Change>) {
         let mut active = self.active_around(x);
-        active.retain(|&m| m != new);
+        active.retain(|&m| self.edge(m).kind != Kind::Idle);
         self.graph.remove_all(&active, out);
+        active.into_iter().for_each(|m| self.graph.idle(m));
         self.hubs[x as usize] = true;
     }
 
     /// The links at `x` that have no hub at either end, in a fixed order.
     fn active_around(&self, x: u32) -> Vec<u32> {
         let mut found: Vec<u32> = self
-            .links_at(x)
-            .filter(|&m| !self.links[m as usize].ends.iter().any(|&y| self.hubs[y as usize]))
+            .graph
+            .edges_at(x)
+            .filter(|&m| !self.edge(m).ends.iter().any(|&y| self.hubs[y as usize]))
             .collect();
-        found.sort_unstable_by_key(|&m| self.links[m as usize].ends);
+        found.sort_unstable_by_key(|&m| self.edge(m).ends);
         found
     }
 
@@ -384,19 +352,16 @@ impl Engine {
         let mut dead = Vec::new();
         for timer in rung.into_iter().flatten() {
             if self.is_due(timer, now) {
-                dead.push(timer.link);
+                dead.extend(self.unindex(self.edge(timer.link).ends));
             }
-        }
-        for &l in &dead {
-            self.index.remove(self.links[l as usize].ends);
         }
         self.drop_links(&dead, out);
     }
 
     /// Sets a timer, or if the wheel is ahead of its time, keeps it at hand.
-    fn arm(&mut self, timer: Timer) {
-        if timer.due > self.timers.now() {
-            self.timers.set(timer);
+    fn arm(&mut self, timer: Timer, due: u64) {
+        if due > self.timers.now() {
+            self.timers.set(timer, due);
         } else {
             self.rung[1].push(timer);
         }
@@ -405,16 +370,15 @@ impl Engine {
     /// Turns the wheel to `now`, setting aside up to `limit` timers that ring.
     /// Returns whether it got there.
     fn ring(&mut self, now: u64, limit: usize) -> bool {
-        let (links, index, graph) = (&self.links, &self.index, &self.graph);
-        let rung = &mut self.rung;
+        let (edges, rung) = (self.graph.edges(), &mut self.rung);
         self.timers.advance(now, limit, |timer| {
-            let link = &links[timer.link as usize];
-            if !link.alive || link.generation != timer.generation {
+            let edge = &edges[timer.link as usize];
+            if edge.kind == Kind::Absent || edge.generation != timer.generation {
                 return None;
             }
-            let deadline = index.deadline(link.ends).expect("a live link is in the index");
+            let deadline = edge.deadline.load(Relaxed);
             if deadline <= now {
-                rung[graph.is_tree(timer.link) as usize].push(timer);
+                rung[(edge.kind == Kind::Tree) as usize].push(timer);
             }
             Some(deadline).filter(|&d| d > now && d != FOREVER)
         })
@@ -423,13 +387,13 @@ impl Engine {
     /// Whether the link of a timer that has rung is still there and due. If it
     /// was renewed, sets its timer again.
     fn is_due(&mut self, timer: Timer, now: u64) -> bool {
-        let link = &self.links[timer.link as usize];
-        if !link.alive || link.generation != timer.generation {
+        let edge = self.edge(timer.link);
+        if edge.kind == Kind::Absent || edge.generation != timer.generation {
             return false;
         }
-        let due = self.index.deadline(link.ends).expect("a live link is in the index");
+        let due = edge.deadline.load(Relaxed);
         if due > now && due != FOREVER {
-            self.arm(Timer { due, ..timer });
+            self.arm(timer, due);
         }
         due <= now
     }
@@ -448,7 +412,7 @@ impl Engine {
             while found.len() < limit && (kind == 0 || all_rung) {
                 let Some(timer) = self.rung[kind].pop() else { break };
                 if self.is_due(timer, now) {
-                    found.push(self.links[timer.link as usize].ends);
+                    found.push(self.edge(timer.link).ends);
                 }
             }
         }
@@ -457,7 +421,7 @@ impl Engine {
 
     /// Drops these links, whatever their deadlines.
     pub fn drop_all(&mut self, gone: impl Iterator<Item = [u32; 2]>, out: &mut Vec<Change>) {
-        let dead: Vec<u32> = gone.filter_map(|ends| self.index.remove(ends)).collect();
+        let dead: Vec<u32> = gone.filter_map(|ends| self.unindex(ends)).collect();
         self.drop_links(&dead, out);
     }
 
@@ -487,8 +451,8 @@ impl Engine {
 
     /// Every link and its deadline, in no particular order.
     pub fn all_links(&self) -> impl Iterator<Item = ([u32; 2], u64)> + '_ {
-        let live = self.links.iter().filter(|l| l.alive);
-        live.map(|l| (l.ends, self.index.deadline(l.ends).expect("a live link is in the index")))
+        let live = self.graph.edges().iter().filter(|e| e.kind != Kind::Absent);
+        live.map(|e| (e.ends, e.deadline.load(Relaxed)))
     }
 
     pub fn hubs(&self) -> impl Iterator<Item = u32> + '_ {
@@ -503,54 +467,76 @@ impl Engine {
         for counts in &image.counts {
             (0..COUNTERS).for_each(|i| e.magnitude[i] += counts[i].unsigned_abs());
         }
-        e.around.resize(image.counts.len(), Around::default());
+        e.degree.resize(image.counts.len(), 0);
         if hub_limit.is_some() {
             e.hubs.resize(image.counts.len(), false);
             image.hubs.iter().for_each(|&v| e.hubs[v as usize] = true);
         }
         e.index.reserve(image.links.len());
-        e.links.reserve(image.links.len());
         e.timers = Timers::new(image.clock);
-        let mut active = Vec::with_capacity(image.links.len());
         for (l, &(ends, deadline)) in (0..).zip(&image.links) {
             if deadline != FOREVER {
-                e.timers.set(Timer { due: deadline, link: l, generation: 0 });
+                e.timers.set(Timer { link: l, generation: 0 }, deadline);
             }
-            e.links.push(Link { ends, next: [0; 2], prev: [0; 2], generation: 0, alive: true });
-            e.attach(l);
-            e.index.insert(ends, l, deadline);
-            if !ends.iter().any(|&v| e.is_hub(v)) {
-                active.push((l, ends));
-            }
+            ends.iter().for_each(|&x| e.degree[x as usize] += 1);
+            e.index.insert(ends, l);
         }
-        e.graph =
-            Graph::build(glance, alive, &image.counts, &active, &image.names, image.next_name);
+        let connects = |ends: [u32; 2]| !ends.iter().any(|&v| e.is_hub(v));
+        let links = image.links.iter().map(|&(ends, due)| (ends, due, connects(ends)));
+        let (links, next_name) = (links.collect(), image.next_name);
+        e.graph = Graph::build(glance, alive, &image.counts, links, &image.names, next_name);
         e
     }
 
     /// Panics if any invariant is broken. Reads everything.
     pub fn check(&self) {
         self.graph.check();
-        let live = self.links.iter().filter(|l| l.alive);
-        for link in live.clone() {
-            assert!(self.index.deadline(link.ends) > Some(self.clock), "a dead link is still here");
+        let live = || (0..).zip(self.graph.edges()).filter(|e| e.1.kind != Kind::Absent);
+        for (l, edge) in live() {
+            assert!(edge.deadline.load(Relaxed) > self.clock, "a dead link is still here");
+            assert_eq!(self.find(edge.ends), Some(l));
+            let idle = edge.ends.iter().any(|&v| self.is_hub(v));
+            assert_eq!(edge.kind == Kind::Idle, idle);
         }
-        assert_eq!(live.clone().count(), self.index.len());
-        assert_eq!(self.around.iter().map(|a| a.count as usize).sum::<usize>(), 2 * live.count());
-        for (v, around) in (0..).zip(&self.around) {
-            let mut before = 0;
-            let mut count = 0;
-            for l in self.links_at(v) {
-                let link = &self.links[l as usize];
-                assert!(link.alive && link.ends.contains(&v));
-                assert_eq!(link.prev[link.side(v)], before);
-                (before, count) = (l + 1, count + 1);
-            }
-            assert_eq!(count, around.count);
+        assert_eq!(live().count(), self.index.len());
+        for (v, &degree) in (0..).zip(&self.degree) {
+            let mut at: Vec<u32> = self.graph.edges_at(v).collect();
+            assert!(at.iter().all(|&l| self.edge(l).ends.contains(&v)));
+            at.sort_unstable();
+            at.dedup();
+            assert_eq!(at.len(), degree as usize, "a list is wrong");
             if let Some(limit) = self.hub_limit {
-                let ok = if self.is_hub(v) { count > limit / 2 } else { count <= limit };
+                let ok = if self.is_hub(v) { degree > limit / 2 } else { degree <= limit };
                 assert!(ok, "hub flag is wrong");
             }
         }
+        assert_eq!(self.degree.iter().map(|&d| d as usize).sum::<usize>(), 2 * live().count());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link that keeps coming back under the same number has one timer in the
+    /// end, not one for every time.
+    #[test]
+    fn old_timers_go_away() {
+        let mut e = Engine::new(None, 512);
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            e.add_vertex(0);
+            e.add_vertex(1);
+            e.link(0, 1, 50, &mut out);
+            assert!(e.unlink(0, 1, &mut out));
+        }
+        e.add_vertex(0);
+        e.add_vertex(1);
+        e.link(0, 1, 50, &mut out);
+        e.renew(0, 1, 5000);
+        e.advance(60, &mut out);
+        assert_eq!((e.link_count(), e.timers.waiting()), (1, 1));
+        e.advance(5000, &mut out);
+        assert_eq!((e.link_count(), e.timers.waiting()), (0, 0));
     }
 }

@@ -394,6 +394,66 @@ fn followers() {
     println!("snapshot, or {log:.1} s if the leader has not compacted its log.");
 }
 
+/// What it takes to hold a mesh whose links all expire.
+fn memory() {
+    let env = |k: &str| std::env::var(k);
+    let mut rng = world::Rng(4);
+    let side: usize = env("SIDE").map_or(500, |s| s.parse().unwrap());
+    let things = side * side;
+    let mut start = Vec::new();
+    for v in 0..things {
+        let (x, y) = (v / side, v % side);
+        for (ok, w) in [
+            (y + 1 < side, v + 1),
+            (x + 1 < side, v + side),
+            (x + 1 < side && y + 1 < side, v + side + 1),
+            (x + 1 < side && y > 0, v + side - 1),
+        ] {
+            if ok {
+                start.push((v as u32, w as u32, 3_600_000 + rng.below(3_600_000) as u64));
+            }
+        }
+    }
+    (1..start.len()).rev().for_each(|i| start.swap(i, rng.below(i + 1)));
+    let links = start.len();
+    let w = World { name: "", things, marked: vec![], start, start_clock: 1, calls: vec![] };
+    println!("\n### Memory\n");
+    println!("{things} devices in a mesh with {links} links, each with its own time to expire.\n");
+    println!("| System | MB | bytes per link | load, s |\n|---|---|---|---|");
+    let show = |name: &str, bytes: f64, t: Instant| {
+        let load = t.elapsed().as_secs_f64();
+        println!("| {name} | {:.0} | {:.0} | {load:.1} |", bytes / 1e6, bytes / links as f64);
+    };
+    let at = env("ARCHIPELAGO").unwrap();
+    let t = Instant::now();
+    Server::new(&at).load(&w);
+    let pid = env("ARCHIPELAGO_PID").unwrap();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let rss = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+    show("Archipelago", rss.trim().trim_end_matches(" kB").parse::<f64>().unwrap() * 1024.0, t);
+    if let Ok(at) = env("REDIS") {
+        let t = Instant::now();
+        Redis::new(&at).load(&w);
+        show("Redis, the data alone", used(&at, "used_memory_dataset:"), t);
+        show("Redis, the whole process", used(&at, "used_memory_rss:"), t);
+    }
+    if let Ok(at) = env("FALKOR") {
+        let t = Instant::now();
+        Falkor::new(&at).load(&w);
+        show("FalkorDB, the whole process", used(&at, "used_memory_rss:"), t);
+    }
+    if let Ok(at) = env("POSTGRES") {
+        let t = Instant::now();
+        PostgresLabels::new(&at).load(&w);
+        show("PostgreSQL with labels, on disk", tables_size(&at), t);
+    }
+}
+
+fn used(at: &str, field: &str) -> f64 {
+    let stores::Reply::Text(info) = Resp::connect(at).ask(&["INFO", "memory"]) else { panic!() };
+    info.lines().find_map(|l| l.strip_prefix(field)).unwrap().trim().parse().unwrap()
+}
+
 /// How much of the work of the device fleet a coordinator is spared.
 fn shards() {
     println!("\n### Shards\n");
@@ -528,6 +588,7 @@ fn main() {
             main_link(stores);
         }
         "social" => social::run(),
+        "memory" => memory(),
         "shards" => shards(),
         "dark" => {
             let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(&env("ARCHIPELAGO")))];
@@ -570,7 +631,7 @@ fn main() {
         }
         "followers" => followers(),
         _ => {
-            panic!("use: algorithms, load, followers, databases, dark, main-link, social or shards")
+            panic!("use: algorithms, load, followers, databases, dark, main-link, memory, social or shards")
         }
     }
 }

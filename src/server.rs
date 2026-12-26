@@ -779,6 +779,19 @@ fn read(shared: &Shared, state: &State, name: &str, args: &[&str], out: &mut Vec
                 }
             },
         },
+        ("NEAR", [key, steps, limit]) => match (steps.parse(), limit.parse()) {
+            (Ok(steps), Ok(limit)) => match db.near(key, steps, limit) {
+                Err(e) => error(out, e),
+                Ok(near) => {
+                    array(out, 2 * near.len());
+                    for (other, steps) in near {
+                        text(out, other);
+                        int(out, steps as u64);
+                    }
+                }
+            },
+            _ => error(out, "the steps and the limit must be numbers"),
+        },
         ("CHANGES", [since, count]) => match (since.parse::<u64>(), count.parse::<usize>()) {
             (Ok(since), Ok(count)) => {
                 let h = &state.history;

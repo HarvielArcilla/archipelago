@@ -1,122 +1,160 @@
 //! Finds links by their ends.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
+#[derive(Clone, Copy, Default)]
 struct Slot {
-    /// Both ends, packed. Zero is empty: no link has both ends at vertex 0.
-    ends: u64,
-    /// The link is alive while the clock is below this. Atomic so that clients
-    /// can renew links at the same time. Lean: renew_comm.
-    deadline: AtomicU64,
+    hash: u32,
+    /// One higher than the link, so that zero is an empty slot.
     link: u32,
 }
 
-/// A hash table with the deadline inside, so that a renewal, by far the most
-/// common call, touches memory once.
+/// An open hash table that leaves the ends to the links themselves. Slots are in
+/// the order of the hashes, apart from what gets in the way, so the table can
+/// grow by any factor without looking at a link.
 pub(crate) struct Index {
     slots: Vec<Slot>,
     len: usize,
 }
 
-fn pack([u, v]: [u32; 2]) -> u64 {
-    (u as u64) << 32 | v as u64
-}
-
-fn empty(n: usize) -> Vec<Slot> {
-    (0..n).map(|_| Slot { ends: 0, deadline: AtomicU64::new(0), link: 0 }).collect()
+/// The ends are numbers that the database chose, so clients cannot aim for
+/// collisions.
+fn hash([u, v]: [u32; 2]) -> u32 {
+    let x = (u as u64) << 32 | v as u64;
+    let x = (x ^ x >> 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ x >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (x >> 32) as u32
 }
 
 impl Index {
     pub fn new() -> Self {
-        Index { slots: empty(16), len: 0 }
+        Index { slots: vec![Slot::default(); 16], len: 0 }
     }
 
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Where a link would be if nothing were in the way. The ends are numbers
-    /// that the database chose, so clients cannot aim for collisions.
-    fn home(&self, ends: u64) -> usize {
-        let x = (ends ^ ends >> 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let x = (x ^ x >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        (x ^ x >> 32) as usize & (self.slots.len() - 1)
+    /// Where a link would be if nothing were in the way.
+    fn home(&self, hash: u32) -> usize {
+        ((hash as u64 * self.slots.len() as u64) >> 32) as usize
     }
 
-    /// The slot of a link, or the empty one where it belongs.
-    fn find(&self, ends: u64) -> usize {
-        let mut i = self.home(ends);
-        while self.slots[i].ends != ends && self.slots[i].ends != 0 {
-            i = (i + 1) & (self.slots.len() - 1);
+    fn after(&self, i: usize) -> usize {
+        if i + 1 == self.slots.len() {
+            0
+        } else {
+            i + 1
         }
-        i
     }
 
-    fn slot(&self, ends: [u32; 2]) -> Option<&Slot> {
-        let s = &self.slots[self.find(pack(ends))];
-        (s.ends != 0).then_some(s)
+    /// The slot of a link, or the empty one where it belongs. `ends_of` tells
+    /// the ends of a link.
+    fn find(&self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> usize {
+        let hash = hash(ends);
+        let mut i = self.home(hash);
+        loop {
+            let s = self.slots[i];
+            if s.link == 0 || s.hash == hash && ends_of(s.link - 1) == ends {
+                return i;
+            }
+            i = self.after(i);
+        }
     }
 
-    pub fn deadline(&self, ends: [u32; 2]) -> Option<u64> {
-        self.slot(ends).map(|s| s.deadline.load(Relaxed))
+    pub fn get(&self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> Option<u32> {
+        self.slots[self.find(ends, ends_of)].link.checked_sub(1)
     }
 
-    /// Moves a deadline later, never closer. `None` if there is no such link;
-    /// otherwise whether it moved.
-    pub fn renew(&self, ends: [u32; 2], deadline: u64) -> Option<bool> {
-        self.slot(ends).map(|s| s.deadline.fetch_max(deadline, Relaxed) < deadline)
+    fn put(&mut self, slot: Slot) {
+        let mut i = self.home(slot.hash);
+        while self.slots[i].link != 0 {
+            i = self.after(i);
+        }
+        self.slots[i] = slot;
     }
 
     /// Adds a link that is not there yet.
-    pub fn insert(&mut self, ends: [u32; 2], link: u32, deadline: u64) {
-        if (self.len + 1) * 8 > self.slots.len() * 5 {
-            self.resize(self.slots.len() * 2);
+    pub fn insert(&mut self, ends: [u32; 2], link: u32) {
+        // Three quarters full at most, and half after growing.
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.resize(self.slots.len() * 3 / 2);
         }
-        let i = self.find(pack(ends));
-        debug_assert_eq!(self.slots[i].ends, 0);
-        self.slots[i] = Slot { ends: pack(ends), deadline: AtomicU64::new(deadline), link };
+        self.put(Slot { hash: hash(ends), link: link + 1 });
         self.len += 1;
     }
 
     /// Makes room for `n` links at once.
     pub fn reserve(&mut self, n: usize) {
-        let size = ((self.len + n) * 8 / 5 + 1).next_power_of_two();
+        let size = (self.len + n) * 3 / 2 + 1;
         if size > self.slots.len() {
             self.resize(size);
         }
     }
 
     fn resize(&mut self, size: usize) {
-        let old = std::mem::replace(&mut self.slots, empty(size));
-        for s in old.into_iter().filter(|s| s.ends != 0) {
-            let i = self.find(s.ends);
-            self.slots[i] = s;
-        }
+        let old = std::mem::replace(&mut self.slots, vec![Slot::default(); size]);
+        old.into_iter().filter(|s| s.link != 0).for_each(|s| self.put(s));
     }
 
-    pub fn remove(&mut self, ends: [u32; 2]) -> Option<u32> {
-        let mask = self.slots.len() - 1;
-        let mut hole = self.find(pack(ends));
-        if self.slots[hole].ends == 0 {
-            return None;
-        }
-        let link = self.slots[hole].link;
+    pub fn remove(&mut self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> Option<u32> {
+        let mut hole = self.find(ends, ends_of);
+        let link = self.slots[hole].link.checked_sub(1)?;
         self.len -= 1;
         // Pull later slots back over the hole unless that would put them before
         // their home, so that no search ever stops early.
+        let n = self.slots.len();
         let mut i = hole;
         loop {
-            i = (i + 1) & mask;
-            if self.slots[i].ends == 0 {
+            i = self.after(i);
+            let slot = self.slots[i];
+            if slot.link == 0 {
                 break;
             }
-            let home = self.home(self.slots[i].ends);
-            if (i.wrapping_sub(home) & mask) >= (i.wrapping_sub(hole) & mask) {
-                self.slots.swap(i, hole);
+            let back = |from: usize| if from <= i { i - from } else { i + n - from };
+            if back(self.home(slot.hash)) >= back(hole) {
+                self.slots[hole] = slot;
                 hole = i;
             }
         }
-        self.slots[hole].ends = 0;
+        self.slots[hole] = Slot::default();
         Some(link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// With this many links some share their whole hash.
+    #[test]
+    fn links_with_the_same_hash_stay_apart() {
+        let (mut index, mut model) = (Index::new(), HashMap::new());
+        let mut ends = Vec::new();
+        let mut x = 1u64;
+        let mut hashes = HashMap::new();
+        let mut twins = Vec::new();
+        for l in 0..400_000u32 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let pair = [(x >> 44) as u32, 1 << 20 | (x >> 20) as u32 & 0xF_FFFF];
+            ends.push(pair);
+            if index.get(pair, |l| ends[l as usize]).is_none() {
+                index.insert(pair, l);
+                model.insert(pair, l);
+                twins.extend(hashes.insert(hash(pair), pair).map(|other| [pair, other]));
+            }
+        }
+        assert!(twins.len() > 5);
+        assert_eq!(index.len(), model.len());
+        for [a, b] in twins {
+            assert_eq!(index.remove(b, |l| ends[l as usize]), model.remove(&b));
+            assert_eq!(index.get(a, |l| ends[l as usize]), Some(model[&a]));
+        }
+        for (i, pair) in ends.iter().enumerate() {
+            assert_eq!(index.get(*pair, |l| ends[l as usize]), model.get(pair).copied());
+            if i % 2 == 0 {
+                assert_eq!(index.remove(*pair, |l| ends[l as usize]), model.remove(pair));
+            }
+        }
+        assert_eq!(index.len(), model.len());
     }
 }

@@ -9,10 +9,11 @@
 const BITS: u32 = 6;
 const LEVELS: usize = 11;
 
-/// Something that rings once.
+/// Something that rings once. When that is, the link itself knows. It may be
+/// later than when the timer was set, but never earlier, so looking once the
+/// slot comes up is soon enough. Lean: slot_comes_first.
 #[derive(Clone, Copy)]
 pub(crate) struct Timer {
-    pub due: u64,
     pub link: u32,
     pub generation: u32,
 }
@@ -31,11 +32,11 @@ impl Timers {
         Timers { now, slots: vec![Vec::new(); LEVELS << BITS], used: [0; LEVELS], open: Vec::new() }
     }
 
-    /// `timer` must be due after now.
-    pub fn set(&mut self, timer: Timer) {
-        debug_assert!(timer.due > self.now);
-        let level = (63 - (self.now ^ timer.due).leading_zeros()) / BITS;
-        let slot = timer.due >> (level * BITS) & 63;
+    /// `due` must be after now.
+    pub fn set(&mut self, timer: Timer, due: u64) {
+        debug_assert!(due > self.now);
+        let level = (63 - (self.now ^ due).leading_zeros()) / BITS;
+        let slot = due >> (level * BITS) & 63;
         self.used[level as usize] |= 1 << slot;
         self.slots[(level << BITS) as usize + slot as usize].push(timer);
     }
@@ -45,8 +46,13 @@ impl Timers {
         self.now
     }
 
-    /// Moves on to `to`, passing each timer that is due to `ring`. That may
-    /// return a later time to set it to. Stops after about `limit` timers, and
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.open.len() + self.slots.iter().map(Vec::len).sum::<usize>()
+    }
+
+    /// Moves on to `to`, passing each timer that may be due to `ring`. That
+    /// returns when it is due if that is after `to`. Stops after about `limit` timers, and
     /// returns whether it got there. If not, call it again before setting
     /// anything that is due by `to`.
     pub fn advance(
@@ -60,11 +66,9 @@ impl Timers {
         }
         loop {
             while let Some(timer) = self.open.pop() {
-                if timer.due > to {
-                    self.set(timer);
-                } else if let Some(due) = ring(timer) {
+                if let Some(due) = ring(timer) {
                     debug_assert!(due > to);
-                    self.set(Timer { due, ..timer });
+                    self.set(timer, due);
                 }
                 limit = limit.saturating_sub(1);
                 if limit == 0 {
@@ -108,13 +112,18 @@ mod tests {
             for round in 0..20_000u32 {
                 if random() % 3 > 0 {
                     let due = now + 1 + random() % (1 << (random() % 40));
-                    timers.set(Timer { due, link: round, generation: 0 });
+                    timers.set(Timer { link: round, generation: 0 }, due);
                     waiting.insert(round, due);
                 }
                 let to = now + random() % (1 << (random() % 24));
                 let mut ring = |t: Timer| {
-                    assert_eq!(waiting.remove(&t.link), Some(t.due), "rings once");
-                    assert!(t.due <= to);
+                    // Now and then a link is renewed before its slot comes up.
+                    let due = waiting.get_mut(&t.link).expect("rings once");
+                    *due += if random() % 8 == 0 { random() % 5000 } else { 0 };
+                    if *due > to {
+                        return Some(*due);
+                    }
+                    waiting.remove(&t.link);
                     let again = t.link.is_multiple_of(4) && random() & 1 == 0;
                     again.then(|| {
                         waiting.insert(t.link, to + 5);

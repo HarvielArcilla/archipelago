@@ -55,18 +55,9 @@ impl Network for Archipelago {
         self.0.ask(&["LINKS", &format!("p{a}"), "100000"]).array().len() / 2
     }
     fn second(&mut self, a: u32) -> Option<usize> {
-        // There is no such command, so it takes a call per friend.
-        let me = format!("p{a}");
-        let mut list = |key: &str| -> Vec<String> {
-            let r = self.0.ask(&["LINKS", key, "100000"]);
-            let names = r.array().iter().step_by(2);
-            names.map(|n| if let Reply::Text(n) = n { n.clone() } else { panic!() }).collect()
-        };
-        let first = list(&me);
-        let mut all: BTreeSet<String> = first.iter().flat_map(|f| list(f)).collect();
-        all.retain(|p| !first.contains(p));
-        all.remove(&me);
-        Some(all.len())
+        // This sends all their names, while the others only send how many.
+        let r = self.0.ask(&["NEAR", &format!("p{a}"), "2", "1000000"]);
+        Some(r.array().iter().filter(|x| matches!(x, Reply::Int(2))).count())
     }
     fn steps(&mut self, a: u32, b: u32) -> Option<usize> {
         let r = self.0.ask(&["PATH", &format!("p{a}"), &format!("p{b}"), "100000000"]);

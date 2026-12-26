@@ -48,7 +48,6 @@ start_archipelago load
 stop_archipelago
 SERVER=$server DIR=$tmp "$bench" followers
 
-start_archipelago db --manual-clock
 if command -v redis-server >/dev/null; then
   mkdir "$tmp/redis"
   redis-server --port 7410 --dir "$tmp/redis" --save '' --appendonly yes \
@@ -74,6 +73,18 @@ if [ -n "$PGBIN" ]; then
   export POSTGRES="host=127.0.0.1 port=7412 user=bench dbname=postgres"
 fi
 sleep 1
+# First, while nothing else has been in these servers.
+memory() { # systems other than Archipelago are set or unset outside
+  "$server" --dir "$tmp/memory$1" --listen 127.0.0.1:7401 --counters marked --sync everysec \
+    2>>"$tmp/log" &
+  pids+=($!)
+  sleep 1
+  SIDE=$1 ARCHIPELAGO=127.0.0.1:7401 ARCHIPELAGO_PID=${pids[0]} "$bench" memory
+  stop_archipelago
+}
+memory 500
+(unset REDIS FALKOR POSTGRES; pids=(); memory 1000)
+start_archipelago db --manual-clock
 "$bench" databases
 stop_archipelago
 start_archipelago dark --manual-clock

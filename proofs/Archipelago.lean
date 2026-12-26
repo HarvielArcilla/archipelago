@@ -520,6 +520,111 @@ theorem wheel_opens_in_time {due now width : Nat} (h : now < due / width * width
     now < due :=
   Nat.lt_of_lt_of_le h (Nat.div_mul_le_self due width)
 
+/-- A timer need not say when it rings, only which link it is for. It waits where
+the deadline was when it was set. Renewals only move that later, so the slot has
+started by the time the link is due, whatever its deadline is by then. -/
+theorem slot_comes_first {set due now width : Nat} (renewed : set ≤ due) (h : due ≤ now) :
+    set / width * width ≤ now :=
+  wheel_misses_nothing (Nat.le_trans renewed h)
+
+/-! ## One record per link
+
+A link is a spare of some level, or part of the rest: the tree edges, and those
+that connect nothing because of a hub. Each thing has one list for each of these.
+-/
+
+/-- The links at `v` of one kind. -/
+def listed {ι κ : Type} [DecidableEq κ] (touches : ι → α → Bool) (kind : ι → κ)
+    (links : List ι) (v : α) (k : κ) : List ι :=
+  links.filter fun l => touches l v && kind l == k
+
+/-- The lists together hold each link at `v`, and no two hold the same one. So
+there is no need for another list of all links, and room for one list per end of
+each link is enough. -/
+theorem lists_cover_links {ι κ : Type} [DecidableEq κ] {touches : ι → α → Bool} {kind : ι → κ}
+    {links : List ι} {v : α} {l : ι} :
+    ((l ∈ links ∧ touches l v = true) ↔ ∃ k, l ∈ listed touches kind links v k) ∧
+      ∀ j k, l ∈ listed touches kind links v j → l ∈ listed touches kind links v k → j = k := by
+  simp only [listed, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
+  constructor
+  · constructor
+    · rintro ⟨m, t⟩
+      exact ⟨kind l, m, t, rfl⟩
+    · rintro ⟨_, m, t, _⟩
+      exact ⟨m, t⟩
+  · rintro j k ⟨_, _, rfl⟩ ⟨_, _, rfl⟩
+    rfl
+
+/-! ## Everything nearby -/
+
+/-- `Walk G v n x`: `n` links lead from `v` to `x`. -/
+inductive Walk (G : Links α) (v : α) : Nat → α → Prop
+  | start : Walk G v 0 v
+  | step {n x y} : Walk G v n x → G x y → Walk G v (n + 1) y
+
+mutual
+/-- What the search finds in round `k`: whatever is linked to something from the
+round before, and has not been seen. -/
+def Round (G : Links α) (v : α) : Nat → α → Prop
+  | 0 => fun x => x = v
+  | k + 1 => fun y => (∃ x, Round G v k x ∧ G x y) ∧ ¬ Seen G v k y
+/-- What it has seen by the end of round `k`. -/
+def Seen (G : Links α) (v : α) : Nat → α → Prop
+  | 0 => fun x => x = v
+  | k + 1 => fun y => Seen G v k y ∨ Round G v (k + 1) y
+end
+
+/-- Round `k` finds exactly the things that are `k` links away and no fewer, so
+the search has everything within `k` steps, each at its right distance, although
+it follows the links of each thing only once. -/
+theorem near_is_exact {v : α} (k : Nat) :
+    (∀ y, Round G v k y ↔ Walk G v k y ∧ ∀ n, n < k → ¬ Walk G v n y) ∧
+      (∀ y, Seen G v k y ↔ ∃ n, n ≤ k ∧ Walk G v n y) := by
+  induction k with
+  | zero =>
+    have zero : ∀ y, Walk G v 0 y ↔ y = v := fun y =>
+      ⟨fun h => by cases h; rfl, fun h => h ▸ .start⟩
+    constructor
+    · intro y
+      simp [Round, zero]
+    · intro y
+      simp [Seen, zero]
+  | succ k ih =>
+    have round : ∀ y, Round G v (k + 1) y ↔
+        Walk G v (k + 1) y ∧ ∀ n, n < k + 1 → ¬ Walk G v n y := by
+      intro y
+      rw [Round]
+      show (_ ∧ ¬ Seen G v k y) ↔ _
+      rw [ih.2 y]
+      constructor
+      · rintro ⟨⟨x, hx, g⟩, new⟩
+        exact ⟨.step ((ih.1 x).1 hx).1 g, fun n hn w => new ⟨n, Nat.le_of_lt_succ hn, w⟩⟩
+      · rintro ⟨w, short⟩
+        refine ⟨?_, fun ⟨n, hn, w'⟩ => short n (Nat.lt_succ_of_le hn) w'⟩
+        cases w with
+        | step w g =>
+          exact ⟨_, (ih.1 _).2 ⟨w, fun n hn w' => short (n + 1) (Nat.succ_lt_succ hn) (.step w' g)⟩, g⟩
+    refine ⟨round, fun y => ?_⟩
+    rw [Seen]
+    show (Seen G v k y ∨ Round G v (k + 1) y) ↔ _
+    rw [ih.2 y, round y]
+    constructor
+    · rintro (⟨n, hn, w⟩ | ⟨w, _⟩)
+      · exact ⟨n, Nat.le_succ_of_le hn, w⟩
+      · exact ⟨k + 1, Nat.le_refl _, w⟩
+    · rintro ⟨n, hn, w⟩
+      by_cases c : ∃ m, m ≤ k ∧ Walk G v m y
+      · exact .inl c
+      · have : n = k + 1 := by
+          refine Nat.le_antisymm hn (Nat.lt_of_not_le fun h => c ⟨n, h, w⟩)
+        exact .inr ⟨this ▸ w, fun m hm w' => c ⟨m, Nat.le_of_lt_succ hm, w'⟩⟩
+
+/-- A round without finds ends the search. -/
+theorem near_can_stop {v : α} {k : Nat} (h : ∀ x, ¬ Round G v k x) (y : α) :
+    ¬ Round G v (k + 1) y := by
+  rw [Round]
+  exact fun ⟨⟨x, hx, _⟩, _⟩ => h x hx
+
 /-! ## Savings -/
 
 /-- What is left after some updates. Each adds `deposit`, and may then spend as

@@ -747,3 +747,11 @@ impl Store for Postgres {
         (r.get(0), r.get(1))
     }
 }
+
+/// The size of all tables and their indexes, in bytes.
+pub fn tables_size(at: &str) -> f64 {
+    let sql = "SELECT sum(pg_total_relation_size(oid))::bigint FROM pg_class
+               WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace";
+    let mut db = postgres::Client::connect(at, postgres::NoTls).unwrap();
+    db.query_one(sql, &[]).unwrap().get::<_, i64>(0) as f64
+}
