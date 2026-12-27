@@ -1,5 +1,11 @@
 # Archipelago
 
+> [!WARNING]
+> **Work in progress.** Archipelago is under active development and is not ready for
+> production use. Version 0.8.0 has no authentication, encryption or automatic failover, and
+> no known deployments. File formats and interfaces may change between minor versions. See
+> [Limitations](#limitations).
+
 Archipelago is an in-memory database that maintains the connected components of an
 undirected graph whose edges expire. It supports edge insertion, deletion, renewal and
 expiry, and answers component queries (identity, size, aggregate counters) in
@@ -9,9 +15,6 @@ replication and sharding.
 
 It runs as a server that speaks the Redis protocol (RESP2), or as an embedded Rust library
 without dependencies.
-
-**Status:** version 0.8.0, pre-release. No known production deployments. File formats and
-interfaces may change between minor versions.
 
 **Contents:** [Data model](#data-model) · [Quick start](#quick-start) ·
 [Commands](#commands) · [Semantics](#semantics) · [Configuration](#configuration) ·
