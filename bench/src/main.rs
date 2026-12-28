@@ -554,6 +554,72 @@ fn shards() {
     }
 }
 
+/// Several clients at once try to keep every island within a size.
+fn guards() {
+    const CLIENTS: usize = 8;
+    const LIMIT: i64 = 200;
+    let addresses = std::env::var("ARCHIPELAGO").unwrap();
+    println!("\n### Keeping islands small\n");
+    println!("{CLIENTS} clients add 5,000 links each among 20,000 things. No island may get larger than {LIMIT}.\n");
+    println!("| Method | round trips per link | links per second | islands that are too large | largest |");
+    println!("|---|---|---|---|---|");
+    let ways = ["ask, then link", "link with a condition"];
+    for ((way, name), address) in ways.iter().enumerate().zip(addresses.split(',')) {
+        let t = Instant::now();
+        let trips: usize = std::thread::scope(|s| {
+            let clients: Vec<_> = (0..CLIENTS)
+                .map(|c| {
+                    s.spawn(move || {
+                        let mut net = Resp::connect(address);
+                        let mut rng = world::Rng(c as u64 * 7919);
+                        let mut trips = 0;
+                        for _ in 0..5_000 {
+                            // Some things are more popular, as always.
+                            let a = rng.below(20_000);
+                            let b =
+                                if rng.chance(30.0) { rng.below(100) } else { rng.below(20_000) };
+                            if a == b {
+                                continue;
+                            }
+                            let (a, b) = (a.to_string(), b.to_string());
+                            if way == 1 {
+                                let limit = LIMIT.to_string();
+                                net.try_ask(&["LINK", &a, &b, "IF", "size", "<=", &limit]);
+                                trips += 1;
+                                continue;
+                            }
+                            let mut island = |k: &str| match net.ask(&["ISLAND", k]).array() {
+                                [] => (-1, 1),
+                                fields => (fields[1].int(), fields[3].int()),
+                            };
+                            let (x, y) = (island(&a), island(&b));
+                            trips += 2;
+                            if (x.0 == y.0 && x.0 >= 0) || x.1 + y.1 <= LIMIT {
+                                net.ask(&["LINK", &a, &b]);
+                                trips += 1;
+                            }
+                        }
+                        trips
+                    })
+                })
+                .collect();
+            clients.into_iter().map(|c| c.join().unwrap()).sum()
+        });
+        let links = (CLIENTS * 5_000) as f64;
+        let rate = links / t.elapsed().as_secs_f64();
+        let mut net = Resp::connect(address);
+        let mut sizes = std::collections::HashMap::new();
+        for v in 0..20_000 {
+            if let [_, id, _, size, ..] = net.ask(&["ISLAND", &v.to_string()]).array() {
+                sizes.insert(id.int(), size.int());
+            }
+        }
+        let large = sizes.values().filter(|&&s| s > LIMIT).count();
+        let largest = sizes.values().max().unwrap();
+        println!("| {name} | {:.1} | {rate:.0} | {large} | {largest} |", trips as f64 / links);
+    }
+}
+
 fn worlds() -> [World; 3] {
     [world::fraud(100_000, 40_000), world::fleet(50_000, 200_000), world::outage(200_000, 200_000)]
 }
@@ -562,9 +628,12 @@ fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
     match mode.as_str() {
-        "databases" => {
+        "guards" => guards(),
+        "databases" | "alerts" => {
             // One Archipelago server per world, because it cannot be emptied.
-            for (w, address) in worlds().iter().zip(env("ARCHIPELAGO").split(',')) {
+            let worlds =
+                if mode == "alerts" { vec![world::alerts(3, 6, 15_000)] } else { worlds().into() };
+            for (w, address) in worlds.iter().zip(env("ARCHIPELAGO").split(',')) {
                 let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(address))];
                 // The others are left out if they are not installed.
                 if let Ok(at) = std::env::var("REDIS") {
@@ -605,7 +674,7 @@ fn main() {
             dark(stores);
         }
         "algorithms" => {
-            for w in &worlds() {
+            for w in worlds().iter().chain([&world::alerts(3, 6, 15_000)]) {
                 table(
                     w,
                     vec![
@@ -631,7 +700,7 @@ fn main() {
         }
         "followers" => followers(),
         _ => {
-            panic!("use: algorithms, load, followers, databases, dark, main-link, memory, social or shards")
+            panic!("use: algorithms, alerts, guards, load, followers, databases, dark, main-link, memory, social or shards")
         }
     }
 }

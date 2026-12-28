@@ -354,12 +354,16 @@ fn tidy(shared: &Shared, bit: u64, turn: u64, whole: &HashSet<[u32; 2]>) -> u64 
 
 /// Why a shard or a coordinator does not take a command, if so.
 pub(crate) fn refusal(shared: &Shared, state: &State, name: &str) -> Option<String> {
+    if name == "MULTI" && (state.coordinator.is_some() || shared.config.shards > 0) {
+        return Some("ERR a transaction needs a database without shards".into());
+    }
     if name == "NEAR" && (state.coordinator.is_some() || shared.config.shards > 0) {
         // The coordinator has only as many links as it takes to connect islands.
         return Some("ERR no server here has all links, so NEAR would miss some".into());
     }
     if let Some(coordinator) = &state.coordinator {
-        let whole = ["ISLAND", "CONNECTED", "MEMBERS", "PATH", "HUB", "CHANGES", "ADD", "SPEND"];
+        let whole =
+            ["ISLAND", "CONNECTED", "MEMBERS", "PATH", "HUB", "CHANGES", "ADD", "SET", "CHECK"];
         return whole
             .contains(&name)
             .then(|| format!("ERR a shard knows only its own links, so ask {coordinator}"));

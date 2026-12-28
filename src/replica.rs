@@ -21,7 +21,7 @@ use std::time::Duration;
 
 /// Changes when servers of different versions can no longer talk, or would make
 /// something else of the same log.
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// A leader that is silent for this long is gone.
 const SILENCE: Duration = Duration::from_secs(5);

@@ -1,4 +1,4 @@
-//! The three simulated worlds. Each gives a starting state and a stream of
+//! The simulated worlds. Each gives a starting state and a stream of
 //! calls, identical for every system. The data is synthetic.
 use std::collections::HashSet;
 
@@ -225,4 +225,67 @@ pub fn outage(homes: usize, checks: usize) -> World {
         start_clock: 1,
         calls,
     }
+}
+
+/// Alerts of a large company. Each links to what it is about, for as long as that
+/// kind of evidence counts, and asks at once which incident it belongs to. Most
+/// have little in common, a few attacks touch hundreds of hosts, and early on a
+/// switch fails, which makes every host behind it complain. Things that are marked
+/// are severe alerts.
+pub fn alerts(days: usize, hours: usize, storm: usize) -> World {
+    const HOSTS: usize = 100_000;
+    const HOUR: u64 = 60 * MINUTE;
+    let mut rng = Rng(47);
+    // Ids: hosts, users, addresses, files, one switch, then alerts.
+    let [users, addresses, files] = [1, 2, 4].map(|k| (k * HOSTS) as u32);
+    let switch = 6 * HOSTS as u32;
+    let now = days as u64 * DAY;
+    let per_hour = HOSTS / 24;
+    // When each alert comes, and what it is about, until when.
+    let mut all: Vec<(u64, Vec<(u32, u64)>)> = Vec::new();
+    for _ in 0..(24 * days + hours) * per_hour {
+        let at = 1 + rng.below((now + hours as u64 * HOUR) as usize) as u64;
+        let host = rng.below(HOSTS) as u32;
+        let mut about = vec![(host, 24 * HOUR), (users + host, 24 * HOUR)];
+        if rng.chance(40.0) {
+            about.push((addresses + rng.below(2 * HOSTS) as u32, 8 * HOUR));
+        }
+        if rng.chance(20.0) {
+            about.push((files + rng.below(2 * HOSTS) as u32, 24 * HOUR));
+        }
+        all.push((at, about));
+    }
+    for attack in 0..20u32 {
+        let from = now - 6 * HOUR + rng.below(12 * HOUR as usize) as u64;
+        for _ in 0..400 {
+            let host = rng.below(HOSTS) as u32;
+            let at = from + rng.below(4 * HOUR as usize) as u64;
+            all.push((at, vec![(host, 24 * HOUR), (files + 7 * attack, 24 * HOUR)]));
+        }
+    }
+    for _ in 0..storm {
+        let at = now + 5 * MINUTE + rng.below(20 * MINUTE as usize) as u64;
+        // The hosts behind the switch are the first ones.
+        all.push((at, vec![(rng.below(storm) as u32, 24 * HOUR), (switch, 24 * HOUR)]));
+    }
+    all.sort();
+    let mut start = Vec::new();
+    let mut calls = Vec::new();
+    let mut clock = now;
+    for (alert, (at, about)) in (switch + 1..).zip(&all) {
+        if *at <= now {
+            let live = about.iter().filter(|x| at + x.1 > now);
+            start.extend(live.map(|&(x, life)| (x, alert, at + life)));
+            continue;
+        }
+        if *at > clock + 10_000 {
+            clock = *at;
+            calls.push(Call::Clock(clock));
+        }
+        calls.extend(about.iter().map(|&(x, life)| Call::Link(x, alert, clock + life)));
+        calls.push(Call::Check(alert));
+    }
+    let things = switch as usize + 1 + all.len();
+    let marked = (switch + 1..things as u32).filter(|_| rng.chance(5.0)).collect();
+    World { name: "Alert storm", things, marked, start, start_clock: now, calls }
 }

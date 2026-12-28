@@ -160,17 +160,17 @@ def compare():
     """Archipelago against the best other system in each task, from
     bench/RESULTS.txt. Above 1, Archipelago is that many times as good."""
     rows = [
-        ("First answer after 25% of links expire", "Redis", 121.0 / 20.4),
-        ("Shortest path", "FalkorDB", 984 / 203),
-        ("Island query, 50,000 nodes", "PostgreSQL, labels", 63.7 / 37.2),
-        ("Nodes at distance 2", "Redis", 317 / 245),
-        ("Link lookup", "Redis", 34 / 36),
-        ("Durable link insertion", "Redis", 182 / 193),
-        ("List 20 neighbors", "Redis", 47 / 54),
-        ("Memory, expiring links", "Redis", 77 / 109),
-        ("In-process calls, small islands", "labels by number", 1864525 / 2937311),
-        ("Bulk load, 500,000 links", "PostgreSQL", 0.6 / 1.2),
-        ("Memory, non-expiring links", "Redis", 16 / 45),
+        ("First answer after 25% of links expire", "Redis", 132.1 / 13.9),
+        ("Alert correlation, calls per second", "PostgreSQL, labels", 22867 / 3952),
+        ("Shortest path", "FalkorDB", 743 / 145),
+        ("Island query, 50,000 nodes", "PostgreSQL, labels", 71.4 / 43.2),
+        ("Nodes at distance 2", "PostgreSQL", 254 / 167),
+        ("Link lookup", "Redis", 44 / 41),
+        ("Durable link insertion", "PostgreSQL", 142 / 147),
+        ("Bulk load, 500,000 links", "PostgreSQL", 0.7 / 0.8),
+        ("In-process calls, small islands", "labels by number", 3041009 / 3583799),
+        ("Memory, expiring links", "Redis", 77 / 110),
+        ("Memory, non-expiring links", "Redis", 16 / 43),
     ]
     from math import log2
     middle, unit, top, step = 446, 48, 92, 42
@@ -200,7 +200,7 @@ def compare():
     y = bottom + 40
     body += f'<rect x="20" y="{y - 11}" width="12" height="12" rx="2" fill="var(--blue)"/>\n' + text(40, y, "Archipelago better", "s")
     body += f'<rect x="330" y="{y - 11}" width="12" height="12" rx="2" fill="var(--orange)"/>\n' + text(350, y, "Archipelago worse", "s")
-    save("compare.svg", 640, y + 20, "Archipelago relative to the best alternative per task, from 5.9 times better to 2.8 times worse", body)
+    save("compare.svg", 640, y + 20, "Archipelago relative to the best alternative per task, from 9.5 times better to 2.7 times worse", body)
 
 
 if __name__ == "__main__":

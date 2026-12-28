@@ -12,7 +12,7 @@
 //! Comments of the form "Lean: name" point at the theorem in `proofs/` that
 //! justifies a step.
 
-use crate::tour::{arc, Block, Dense, Sparse, Table, Total, Tours, ARC, SPARE, TREE_HERE};
+use crate::tour::{arc, Block, Dense, Sparse, Table, Total, Tours, ARC, MARK, SPARE, TREE_HERE};
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -130,6 +130,13 @@ struct Level<T, P> {
 /// vertices. A tree that loses more edges than that is read whole.
 const READ_ALL: usize = if cfg!(tiny_blocks) { 4 } else { 32 };
 
+/// Looks at more spares than this count as long.
+const LONG_LOOK: u64 = if cfg!(tiny_blocks) { 4 } else { 4096 };
+
+/// About how many times as long as looking at a spare it takes a full search to deal
+/// with a spare or a vertex.
+const SEARCH_COST: u64 = 8;
+
 enum Glance {
     Found(u32),
     NothingThere,
@@ -202,12 +209,18 @@ impl<T: Total, P: Table> Level<T, P> {
     /// edges, then spares until one leaves the tree. Returns the edges to move
     /// up and the one that leaves, if any.
     fn harvest(&mut self, edges: &mut [Edge], small: Block) -> (Vec<u32>, Vec<u32>, Option<u32>) {
-        let (mut trees, mut spares) = (Vec::new(), Vec::new());
+        let mut trees = Vec::new();
         // Changing marks never restructures a tree, so `small` stays its root.
         while let Some(a) = self.tours.find_mark(small, TREE_HERE) {
             self.tours.set_mark(a, false);
             trees.push((a & !ARC) >> 1);
         }
+        let (spares, found) = self.harvest_spares(edges, small);
+        (trees, spares, found)
+    }
+
+    fn harvest_spares(&mut self, edges: &mut [Edge], small: Block) -> (Vec<u32>, Option<u32>) {
+        let mut spares = Vec::new();
         while let Some(x) = self.tours.find_mark(small, SPARE) {
             loop {
                 let e = self.spares.get(x);
@@ -218,12 +231,12 @@ impl<T: Total, P: Table> Level<T, P> {
                 let other = edges[e as usize].other(x);
                 self.remove_spare(edges, e);
                 if self.tours.root(other) != small {
-                    return (trees, spares, Some(e));
+                    return (spares, Some(e));
                 }
                 spares.push(e);
             }
         }
-        (trees, spares, None)
+        (spares, None)
     }
 }
 
@@ -261,6 +274,8 @@ pub(crate) struct Graph {
     /// so all such looks together cost no more than a constant number per
     /// update, which keeps the amortized bound. Lean: never_overdrawn.
     savings: u64,
+    /// How many spares long looks have seen that no full search has made up for.
+    owed: u64,
     /// Tree edges that came and went, if somebody wants to know.
     pub news: Option<Vec<(bool, [u32; 2])>>,
 }
@@ -301,6 +316,7 @@ impl Graph {
             next_tag: 1 << 63,
             glance: glance as u64,
             savings: 0,
+            owed: 0,
             news: None,
         }
     }
@@ -383,6 +399,16 @@ impl Graph {
 
     pub fn next_name(&self) -> u64 {
         self.next_name
+    }
+
+    /// Gives the island of `v` a name it had before.
+    pub fn rename(&mut self, v: u32, name: IslandId) {
+        let root = self.root(v);
+        self.base.tours.set_tag(root, name.0);
+    }
+
+    pub fn set_next_name(&mut self, next: u64) {
+        self.next_name = next;
     }
 
     /// Every edge there has been, by number.
@@ -711,25 +737,47 @@ impl Graph {
     /// whole tree up a level even if a way out is close by.
     fn way_out(&mut self, end: u32, i: usize) -> Option<u32> {
         let small = at!(self, i, l => l.tours.root(end));
-        // Longer than this, and the full search would be no worse.
-        let useful = 4 * at!(self, i, l => l.tours.size(small)) as u64;
-        let spend = self.savings.min(useful);
+        // A look that gets to the end costs far less than moving everything, so it
+        // may use all there is. Lean: never_overdrawn.
+        let spend = self.savings;
         let mut left = self.glance + spend;
         let seen = at!(self, i, l => l.glance(&self.edges, small, end, &mut left));
-        self.savings -= spend - left.min(spend);
+        self.savings = left.min(spend);
+        // The same long look may be needed over and over, say if one link between
+        // two dense halves comes and goes. A full search costs several times as
+        // much, but then the next look has nothing to see. So search in full once
+        // looks have cost as much. Lean: searches_are_paid_for.
+        let looked = self.glance + spend - left;
+        if looked > LONG_LOOK {
+            self.owed += looked;
+            let size = at!(self, i, l => l.tours.size(small)) as u64;
+            let price = SEARCH_COST * (looked + size);
+            if self.owed >= price {
+                self.owed -= price;
+                return self.search(small, i, looked, matches!(seen, Glance::NothingThere));
+            }
+        }
         match seen {
             Glance::Found(e) => {
                 at!(mut self, i, l => l.remove_spare(&mut self.edges, e));
                 Some(e)
             }
             Glance::NothingThere => None, // Lean: no_way_out
-            Glance::GaveUp => self.search(small, i),
+            Glance::GaveUp => self.search(small, i, looked, false),
         }
     }
 
     /// The full search. Everything it inspects in vain moves up a level, which
     /// pays for it. Lean: smaller_half_fits, few_levels.
-    fn search(&mut self, small: Block, i: usize) -> Option<u32> {
+    ///
+    /// Comes after a look at `looked` spares, which found that there is no way out
+    /// if `closed`.
+    fn search(&mut self, small: Block, i: usize, looked: u64, closed: bool) -> Option<u32> {
+        // Copying takes time for each vertex, also where no edge has to move.
+        let size = at!(self, i, l => l.tours.size(small)) as u64;
+        if size > 1 && size <= SEARCH_COST * looked {
+            return self.search_whole(small, i, closed);
+        }
         let (trees, spares, found) = at!(mut self, i, l => l.harvest(&mut self.edges, small));
         if self.upper.len() == i {
             self.upper.push(Level::new());
@@ -747,6 +795,78 @@ impl Graph {
             up.add_spare(&mut self.edges, e);
         }
         found
+    }
+
+    /// Like [`search`](Self::search), but moves the tree in one piece. Once its
+    /// edges have moved up, the tree above is the same tree, whatever parts of it
+    /// there were before. Lean: raised_tree_is_whole.
+    fn search_whole(&mut self, small: Block, i: usize, closed: bool) -> Option<u32> {
+        if self.upper.len() == i {
+            self.upper.push(Level::new());
+        }
+        let mut walk = at!(self, i, l => l.tours.walk(small));
+        at!(mut self, i, l => l.tours.clear_marks(small, TREE_HERE));
+        let marked = |s: u32| s & MARK != 0;
+        for &s in walk.iter().filter(|&&s| s & ARC != 0 && marked(s)) {
+            self.edges[((s & !ARC & !MARK) >> 1) as usize].level = i as u8 + 1;
+        }
+        if closed {
+            // So do all spares, a list at a time.
+            at!(mut self, i, l => l.tours.clear_marks(small, SPARE));
+            for v in walk.iter().filter(|&&s| s & ARC == 0 && marked(s)).map(|s| s & !MARK) {
+                let first = at!(mut self, i, l => {
+                    let first = l.spares.get(v);
+                    l.spares.set(v, 0);
+                    first
+                });
+                self.append_spares(v, first, i);
+            }
+        }
+        let up = &mut self.upper[i];
+        for s in &mut walk {
+            let e = *s & !MARK;
+            let mark = if e & ARC == 0 {
+                up.spares.get(e) != 0
+            } else {
+                // One arc carries the mark.
+                e & 1 == 0 && self.edges[((e & !ARC) >> 1) as usize].level == i as u8 + 1
+            };
+            *s = if mark { e | MARK } else { e };
+        }
+        up.tours.replace(&walk);
+        if closed {
+            return None;
+        }
+        let (spares, found) = at!(mut self, i, l => l.harvest_spares(&mut self.edges, small));
+        for &e in &spares {
+            self.edges[e as usize].level = i as u8 + 1;
+            self.upper[i].add_spare(&mut self.edges, e);
+        }
+        found
+    }
+
+    /// Moves the list of level-`i` spares at `v` that starts at `first` up a level,
+    /// in front of the list there.
+    fn append_spares(&mut self, v: u32, first: u32, i: usize) {
+        let up = &mut self.upper[i];
+        let rest = up.spares.get(v);
+        up.spares.set(v, first);
+        let mut at = first;
+        loop {
+            let edge = &mut self.edges[at as usize - 1];
+            let side = edge.side(v);
+            edge.level = i as u8 + 1;
+            if edge.next[side] == 0 {
+                edge.next[side] = rest;
+                break;
+            }
+            at = edge.next[side];
+        }
+        if let Some(rest) = rest.checked_sub(1) {
+            let edge = &mut self.edges[rest as usize];
+            let side = edge.side(v);
+            edge.prev[side] = at;
+        }
     }
 
     /// Turns level-`i` edge `e`, no longer in any list, into a tree edge.

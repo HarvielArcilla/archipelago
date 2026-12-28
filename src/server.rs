@@ -6,7 +6,7 @@
 use crate::log::{empty_log, MAX_DROP};
 pub use crate::replica::failover;
 use crate::shard::{self, Claims, Outbox};
-use crate::{replica, Archipelago, Change, Error};
+use crate::{replica, Archipelago, Change, Compare, Condition, Error};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -434,6 +434,133 @@ fn compact_forever(shared: &Shared) {
     }
 }
 
+/// A transaction that a client is still putting together.
+#[derive(Default)]
+struct Queue {
+    /// Whether it is only to find out what would happen.
+    dry: bool,
+    /// Whether a command was refused, so that the rest must not run.
+    broken: bool,
+    commands: Vec<Vec<String>>,
+}
+
+/// The most commands of a transaction.
+const MAX_QUEUE: usize = 1000;
+
+/// Why a transaction has no effect.
+enum Stop {
+    Dry,
+    /// A condition does not hold.
+    Unmet,
+    Failed(String),
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Stop::Failed(e.to_string())
+    }
+}
+
+/// Takes the next command of a transaction, except for the one that ends it.
+fn enqueue(queue: &mut Queue, words: &[&str], name: &str, out: &mut Vec<u8>) {
+    let fits = matches!(
+        name,
+        "LINK"
+            | "UNLINK"
+            | "ADD"
+            | "SET"
+            | "CHECK"
+            | "ISLAND"
+            | "CONNECTED"
+            | "LINKED"
+            | "PTTL"
+            | "HUB"
+            | "LINKS"
+            | "MEMBERS"
+            | "NEAR"
+            | "PATH"
+    );
+    if fits && queue.commands.len() < MAX_QUEUE {
+        let mut command: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        command[0] = name.to_owned();
+        queue.commands.push(command);
+        out.extend(b"+QUEUED\r\n");
+    } else {
+        queue.broken = true;
+        let why = if fits { "it has too many commands" } else { "it cannot contain this command" };
+        error(out, format!("the transaction is void: {why}"));
+    }
+}
+
+/// Runs a transaction, and returns whether it changed anything.
+fn execute(shared: &Shared, state: &mut State, queue: Queue, out: &mut Vec<u8>) -> bool {
+    let writes = queue.commands.iter().any(|c| is_write(&c[0]));
+    if queue.broken {
+        out.extend(b"-EXECABORT a command was refused, so none has run\r\n");
+        return false;
+    }
+    // A follower can try things out, as nothing remains of it.
+    if let Some(why) = shared.refusal(state).filter(|_| writes && !queue.dry) {
+        out.extend(format!("-{why}\r\n").bytes());
+        return false;
+    }
+    let start = out.len();
+    array(out, queue.commands.len());
+    let mut all = Vec::new();
+    let result = state.db.transact(|tx| {
+        for (i, command) in queue.commands.iter().enumerate() {
+            let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+            let at = out.len();
+            let fail = |why: &dyn std::fmt::Display| {
+                Stop::Failed(format!("command {}: {why}, so none has taken effect", i + 1))
+            };
+            if command[0] == "CHECK" {
+                let met = args.split_first().ok_or(Error::Options("CHECK needs a key".into()));
+                let met = met.and_then(|(key, c)| tx.check(key, &conditions(c)?));
+                if !met.map_err(|e| fail(&e))? {
+                    return Err(Stop::Unmet);
+                }
+                int(out, 1);
+            } else if is_write(&command[0]) {
+                let changes = change(tx.db, &command[0], &args).map_err(|e| fail(&e))?;
+                let changes = changes.ok_or(Stop::Unmet)?;
+                int(out, changes.len() as u64);
+                all.extend(changes);
+            } else {
+                look(tx.db, &command[0], &args, out);
+                if out[at] == b'-' {
+                    let why = String::from_utf8_lossy(&out[at + 5..]).trim_end().to_owned();
+                    return Err(fail(&why));
+                }
+            }
+        }
+        if queue.dry {
+            Err(Stop::Dry)
+        } else {
+            Ok(())
+        }
+    });
+    match result {
+        Ok(()) => {
+            state.history.record(all);
+            return writes;
+        }
+        Err(Stop::Dry) => {}
+        Err(Stop::Unmet) => {
+            out.truncate(start);
+            out.extend(NOTHING);
+        }
+        Err(Stop::Failed(why)) => {
+            out.truncate(start);
+            error(out, why);
+        }
+    }
+    false
+}
+
+/// The answer if a condition does not hold.
+const NOTHING: &[u8] = b"$-1\r\n";
+
 /// How much of the database a batch holds at the moment.
 enum Hold<'a> {
     Nothing,
@@ -447,6 +574,7 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let (mut start, mut end) = (0, 0);
     let mut args: Vec<Range<usize>> = Vec::new();
     let mut out = Vec::new();
+    let mut queue: Option<Queue> = None;
     loop {
         // Everything the client has already sent runs as one batch. It starts
         // with shared access, which is enough to ask and to renew links, and
@@ -492,6 +620,23 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 }
                 None => "",
             };
+            match (name, &mut queue) {
+                ("EXEC", Some(_)) => {}
+                ("DISCARD", Some(_)) => {
+                    queue = None;
+                    out.extend(b"+OK\r\n");
+                    continue;
+                }
+                (_, Some(queue)) => {
+                    enqueue(queue, words, name, &mut out);
+                    continue;
+                }
+                ("EXEC" | "DISCARD", None) => {
+                    error(&mut out, format!("{name} without MULTI"));
+                    continue;
+                }
+                _ => {}
+            }
             if matches!(hold, Hold::Nothing) {
                 hold = Hold::Read(shared.read());
             }
@@ -506,13 +651,23 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                     continue;
                 }
             }
+            if name == "MULTI" {
+                let dry = rest.first().is_some_and(|w| w.eq_ignore_ascii_case("DRY"));
+                if rest.len() > dry as usize {
+                    error(&mut out, "use MULTI or MULTI DRY");
+                } else {
+                    queue = Some(Queue { dry, ..Queue::default() });
+                    out.extend(b"+OK\r\n");
+                }
+                continue;
+            }
             if let Hold::Read(state) = &hold {
                 if name == "LINK" && shared.refusal(state).is_none() && renew(&state.db, rest) {
                     changed.get_or_insert(shared.turn());
                     int(&mut out, 0);
                     continue;
                 }
-                if !is_write(name) && !is_control(name) {
+                if !is_write(name) && !is_control(name) && name != "EXEC" {
                     read(shared, state, name, rest, &mut out);
                     continue;
                 }
@@ -545,7 +700,12 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 continue;
             }
             let Hold::Write(state) = &mut hold else { unreachable!("taken above") };
-            if !is_write(name) {
+            if let Some(queue) = queue.take() {
+                let turn = shared.turn();
+                if execute(shared, state, queue, &mut out) {
+                    changed.get_or_insert(turn);
+                }
+            } else if !is_write(name) {
                 read(shared, state, name, rest, &mut out);
             } else if let Some(why) = shared.refusal(state) {
                 out.extend(format!("-{why}\r\n").bytes());
@@ -646,7 +806,7 @@ fn parse(input: &[u8], args: &mut Vec<Range<usize>>) -> Result<Option<usize>, &'
 }
 
 fn is_write(name: &str) -> bool {
-    matches!(name, "LINK" | "UNLINK" | "ADD" | "SPEND" | "ADVANCE")
+    matches!(name, "LINK" | "UNLINK" | "ADD" | "SET" | "ADVANCE")
 }
 
 /// Commands about the server rather than the data.
@@ -716,18 +876,56 @@ fn lifetime(unit: &str, n: &str) -> Result<Duration, Error> {
     }
 }
 
-/// Renews a link with shared access. False if that is not all there is to do.
-fn renew(db: &Archipelago, args: &[&str]) -> bool {
-    match args {
-        [a, b, unit, n] => lifetime(unit, n).and_then(|life| db.renew(a, b, life)).unwrap_or(false),
-        _ => false,
+/// Reads conditions, each of three words, such as `size <= 500`.
+fn conditions<'a>(words: &[&'a str]) -> Result<Vec<Condition<'a>>, Error> {
+    let (groups, rest) = words.as_chunks::<3>();
+    if groups.is_empty() || !rest.is_empty() {
+        return Err(Error::Options("a condition looks like: size <= 500".into()));
     }
+    let condition = |&[what, compare, value]: &[&'a str; 3]| {
+        let compare = match compare {
+            "<=" => Compare::AtMost,
+            ">=" => Compare::AtLeast,
+            "=" => Compare::Equal,
+            _ => return Err(Error::Options("a condition compares with <=, >= or =".into())),
+        };
+        Ok(Condition { what, compare, value: number(value)? })
+    };
+    groups.iter().map(condition).collect()
 }
 
-fn read(shared: &Shared, state: &State, name: &str, args: &[&str], out: &mut Vec<u8>) {
-    let db = &state.db;
+/// Divides arguments at `IF`, which comes after the first `n` if at all.
+fn split_if<'b, 'a>(
+    args: &'b [&'a str],
+    n: usize,
+) -> Result<(&'b [&'a str], Vec<Condition<'a>>), Error> {
+    let at = args.iter().skip(n).position(|w| w.eq_ignore_ascii_case("IF"));
+    Ok(match at {
+        Some(at) => (&args[..n + at], conditions(&args[n + at + 1..])?),
+        None => (args, Vec::new()),
+    })
+}
+
+/// Renews a link with shared access. False if that is not all there is to do.
+fn renew(db: &Archipelago, args: &[&str]) -> bool {
+    let [a, b, unit, n, rest @ ..] = args else { return false };
+    let done = lifetime(unit, n).and_then(|life| match rest {
+        [] => db.renew(a, b, life),
+        [_, words @ ..] if rest[0].eq_ignore_ascii_case("IF") => {
+            db.renew_if(a, b, life, &conditions(words)?)
+        }
+        _ => Ok(false),
+    });
+    done.unwrap_or(false)
+}
+
+/// Answers a question about the data alone.
+fn look(db: &Archipelago, name: &str, args: &[&str], out: &mut Vec<u8>) {
     match (name, args) {
-        ("PING", []) => out.extend(b"+PONG\r\n"),
+        ("CHECK", [key, words @ ..]) => match conditions(words).and_then(|c| db.check(key, &c)) {
+            Ok(met) => int(out, met as u8),
+            Err(e) => error(out, e),
+        },
         ("CONNECTED", [a, b]) => int(out, db.connected(a, b) as u8),
         ("LINKED", [a, b]) => int(out, db.linked(a, b) as u8),
         // As in Redis: -1 is forever, -2 is no such link.
@@ -792,6 +990,13 @@ fn read(shared: &Shared, state: &State, name: &str, args: &[&str], out: &mut Vec
             },
             _ => error(out, "the steps and the limit must be numbers"),
         },
+        _ => error(out, format!("unknown command or wrong arguments: {name}")),
+    }
+}
+
+fn read(shared: &Shared, state: &State, name: &str, args: &[&str], out: &mut Vec<u8>) {
+    match (name, args) {
+        ("PING", []) => out.extend(b"+PONG\r\n"),
         ("CHANGES", [since, count]) => match (since.parse::<u64>(), count.parse::<usize>()) {
             (Ok(since), Ok(count)) => {
                 let h = &state.history;
@@ -819,7 +1024,7 @@ fn read(shared: &Shared, state: &State, name: &str, args: &[&str], out: &mut Vec
         }
         // Clients ask these on connecting and accept an empty answer.
         ("COMMAND" | "CLIENT" | "CONFIG", _) => out.extend(b"*0\r\n"),
-        _ => error(out, format!("unknown command or wrong arguments: {name}")),
+        _ => look(&state.db, name, args, out),
     }
 }
 
@@ -903,33 +1108,46 @@ fn control(shared: &Shared, state: &mut State, name: &str, args: &[&str], out: &
     }
 }
 
-fn write(state: &mut State, name: &str, args: &[&str], out: &mut Vec<u8>) {
-    let db = &mut state.db;
-    let result = match (name, args) {
-        ("LINK", [a, b]) => db.link(a, b),
-        ("LINK", [a, b, unit, n]) => lifetime(unit, n).and_then(|life| db.link_for(a, b, life)),
-        ("UNLINK", [a, b]) => Ok(db.unlink(a, b)),
-        ("ADVANCE", [ms]) => {
-            number(ms).map(|ms| db.advance(Duration::from_millis(ms.max(0) as u64)))
-        }
-        ("ADD", [key, counter, delta]) => {
-            number(delta).and_then(|d| db.add(key, counter, d)).map(|()| Vec::new())
-        }
-        ("SPEND", [key, counter, amount, limit]) => {
-            let r = number(amount).and_then(|a| db.spend(key, counter, a, number(limit)?));
-            return match r {
-                Ok(done) => int(out, done as u8),
-                Err(e) => error(out, e),
-            };
-        }
-        _ => Err(Error::Options(format!("wrong arguments for {name}"))),
+/// Makes a change. `None` if a condition does not hold.
+fn change(db: &mut Archipelago, name: &str, args: &[&str]) -> Result<Option<Vec<Change>>, Error> {
+    let (args, conditions) = match name {
+        "LINK" => split_if(args, 2)?,
+        "ADD" | "SET" => split_if(args, 3)?,
+        _ => (args, Vec::new()),
     };
-    match result {
+    Ok(match (name, args) {
+        ("LINK", [a, b, time @ ..]) if matches!(time.len(), 0 | 2) => {
+            let life = match time {
+                [unit, n] => Some(lifetime(unit, n)?),
+                _ => None,
+            };
+            match life {
+                _ if !conditions.is_empty() => db.link_if(a, b, life, &conditions)?,
+                Some(life) => Some(db.link_for(a, b, life)?),
+                None => Some(db.link(a, b)?),
+            }
+        }
+        ("UNLINK", [a, b]) => Some(db.unlink(a, b)),
+        ("ADVANCE", [ms]) => Some(db.advance(Duration::from_millis(number(ms)?.max(0) as u64))),
+        ("ADD" | "SET", [key, counter, n]) => {
+            let mut delta = number(n)?;
+            if name == "SET" {
+                delta = db.delta_to(key, counter, delta)?;
+            }
+            db.add_if(key, counter, delta, &conditions)?.then(Vec::new)
+        }
+        _ => return Err(Error::Options(format!("wrong arguments for {name}"))),
+    })
+}
+
+fn write(state: &mut State, name: &str, args: &[&str], out: &mut Vec<u8>) {
+    match change(&mut state.db, name, args) {
         // How many merges and splits it caused.
-        Ok(changes) => {
+        Ok(Some(changes)) => {
             int(out, changes.len() as u64);
             state.history.record(changes);
         }
+        Ok(None) => out.extend(NOTHING),
         Err(e) => error(out, e),
     }
 }

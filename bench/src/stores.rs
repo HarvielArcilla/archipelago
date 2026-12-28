@@ -151,7 +151,7 @@ pub enum Reply {
     Nil,
 }
 impl Reply {
-    fn int(&self) -> i64 {
+    pub fn int(&self) -> i64 {
         match self {
             Reply::Int(n) => *n,
             Reply::Text(s) => s.parse::<f64>().unwrap() as i64,

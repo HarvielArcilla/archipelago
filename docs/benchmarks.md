@@ -2,7 +2,7 @@
 
 This document describes how the figures in the README were obtained. The unedited output is in
 [`bench/RESULTS.txt`](../bench/RESULTS.txt). Unless stated otherwise, all figures are for
-version 0.8.0.
+version 0.9.0.
 
 ## Reproduction
 
@@ -20,7 +20,7 @@ return different answers.
 |---|---|
 | Machine | Virtual machine, 2 cores, Intel Xeon 2.1 GHz, 8 GB memory |
 | Network | Loopback; clients and servers share the two cores |
-| Archipelago | 0.8.0, `--sync everysec` |
+| Archipelago | 0.9.0, `--sync everysec` |
 | Redis | 7.0.15, append-only file, `appendfsync everysec` |
 | FalkorDB | Module of the `falkordblite` 0.14.0 package, no persistence |
 | PostgreSQL | 16.16, `shared_buffers=1GB`, `work_mem=64MB`, `synchronous_commit=off`, `jit=off` |
@@ -54,6 +54,7 @@ Limits of the comparison:
 | Fraud | 400,000 | 304,203 | 164,000 | Median 9, maximum 725 nodes |
 | Fleet | 50,000 | 160,556 | 1,294,445 | One main island of about 49,600 nodes |
 | Outage | 200,000 | 200,980 | 209,998 | About 10,000 nodes each |
+| Alerts | 947,949 | 238,962 | 151,229 | Queried islands: median 16,281, maximum 68,843 nodes |
 
 - **Fraud.** 100,000 accounts, each linked to a device, a card and an address for 90 days from
   each payment. 10% of accounts belong to 30 groups that share devices and addresses. Each
@@ -63,6 +64,10 @@ Limits of the comparison:
   130 s.
 - **Outage.** 20 substations feeding trees of lines with few loops. One link fails or is
   repaired per 20 queries.
+- **Alerts.** 100,000 hosts with their users, 200,000 addresses and 200,000 files. One alert per host and
+  day on average, linked to its host and user for 24 hours, and in part to an address for 8 hours or a
+  file for 24 hours. 20 attacks with 400 alerts each share a file. A failed switch causes 15,000
+  alerts within 20 minutes. Each alert is followed by a query of its island.
 
 ## Component queries over the network
 
@@ -71,25 +76,30 @@ only part of the sequence.
 
 | Workload | System | Calls/s | Query mean, us | Query p99, us | Write mean, us | Write max, us |
 |---|---|---|---|---|---|---|
-| Fraud | Archipelago | 27,497 | 36 | 76 | 36 | 2,646 |
-| | PostgreSQL, labels | 12,086 | 67 | 156 | 88 | 4,427 |
-| | Redis | 4,257 | 777 | 3,542 | 60 | 3,773 |
-| | PostgreSQL, recursive | 3,754 | 785 | 3,586 | 99 | 3,475 |
-| | FalkorDB | 304 | 13,407 | 57,367 | 24 | 22,749 |
-| Fleet | Archipelago | 27,705 | 37 | 76 | 36 | 3,511 |
-| | PostgreSQL, labels | 12,848 | 64 | 140 | 78 | 5,174 |
-| | FalkorDB | 891 | 24,441 | 42,033 | 0.7 | 34 |
-| | Redis | 107 | 209,374 | 308,215 | 59 | 934 |
-| | PostgreSQL, recursive | 71 | 342,722 | 423,973 | 96 | 640 |
-| Outage | Archipelago | 26,958 | 37 | 74 | 45 | 4,013 |
-| | PostgreSQL, labels | 6,381 | 80 | 210 | 1,682 | 54,531 |
-| | FalkorDB | 36 | 28,915 | 52,524 | 2,534 | 21,219 |
-| | Redis | 31 | 33,589 | 65,995 | 181 | 390 |
-| | PostgreSQL, recursive | 29 | 35,849 | 42,822 | 393 | 578 |
+| Fraud | Archipelago | 22,951 | 44 | 86 | 43 | 1,536 |
+| | PostgreSQL, labels | 10,966 | 74 | 120 | 97 | 3,697 |
+| | Redis | 4,606 | 713 | 2,480 | 57 | 1,385 |
+| | PostgreSQL, recursive | 3,478 | 860 | 2,790 | 102 | 1,533 |
+| | FalkorDB | 345 | 11,824 | 48,217 | 18 | 23,736 |
+| Fleet | Archipelago | 23,554 | 43 | 85 | 42 | 1,646 |
+| | PostgreSQL, labels | 10,943 | 71 | 116 | 92 | 2,235 |
+| | FalkorDB | 1,044 | 20,665 | 36,864 | 0.4 | 43 |
+| | Redis | 101 | 226,150 | 266,309 | 63 | 1,252 |
+| | PostgreSQL, recursive | 86 | 259,240 | 304,074 | 99 | 1,727 |
+| Outage | Archipelago | 23,644 | 42 | 82 | 47 | 1,394 |
+| | PostgreSQL, labels | 5,900 | 95 | 158 | 1,650 | 54,037 |
+| | FalkorDB | 41 | 25,502 | 44,431 | 1,805 | 16,891 |
+| | Redis | 33 | 31,520 | 33,203 | 117 | 166 |
+| | PostgreSQL, recursive | 24 | 43,293 | 45,735 | 287 | 400 |
+| Alerts | Archipelago | 22,867 | 41 | 83 | 45 | 868 |
+| | PostgreSQL, labels | 3,952 | 83 | 135 | 329 | 127,188 |
+| | Redis | 141 | 23,223 | 48,327 | 70 | 1,460 |
+| | PostgreSQL, recursive | 117 | 28,391 | 67,634 | 115 | 360 |
+| | FalkorDB | 110 | 28,873 | 74,688 | 767 | 45,359 |
 
 Most of the latency of Archipelago is the loopback round trip. In the fraud workload, half of
-all queries concern islands of at most 9 nodes; the median query times are 35 us for
-Archipelago, 100 us for Redis and 148 us for the recursive query.
+all queries concern islands of at most 9 nodes; the median query times are 41 us for
+Archipelago, 93 us for Redis and 152 us for the recursive query.
 
 ## Expiry of a region
 
@@ -98,11 +108,11 @@ at the same time.
 
 | System | First correct answer, ms | Subsequent queries, ms |
 |---|---|---|
-| Archipelago | 20.4 | 0.046 |
-| Redis | 121 | 108 |
-| PostgreSQL, recursive | 207 | 171 |
-| PostgreSQL, labels | 14,990 | 0.068 |
-| FalkorDB | 84,374 | 28 |
+| Archipelago | 13.9 | 0.041 |
+| Redis | 132 | 128 |
+| PostgreSQL, recursive | 204 | 199 |
+| PostgreSQL, labels | 16,046 | 0.084 |
+| FalkorDB | 85,612 | 26 |
 
 For the last two systems, the time is dominated by individual deletions sent by the client.
 
@@ -113,12 +123,25 @@ favorable case for Archipelago: no replacement exists and the same link is used 
 
 | Nodes | Archipelago, in process, us | Labels, in process, us |
 |---|---|---|
-| 1,024 | 3.0 | 100 |
-| 65,536 | 4.7 | 15,910 |
-| 1,048,576 | 6.4 | 659,829 |
+| 1,024 | 3.1 | 107 |
+| 65,536 | 3.9 | 11,915 |
+| 1,048,576 | 4.9 | 402,605 |
 
-Over the network with 100,000 nodes, one operation takes 0.079 ms, against 3,433 ms for
+Over the network with 100,000 nodes, one operation takes 0.087 ms, against 3,084 ms for
 PostgreSQL with labels.
+
+The halves above contain few redundant links. With dense halves, every failure requires proof that no
+replacement exists. In process, 400 failures between two halves of 48,400 nodes and 383,000 links
+each:
+
+| | 0.8 | 0.9 |
+|---|---|---|
+| First failure | 113 ms | 45 ms |
+| Slowest failure | 113 ms | 66 ms |
+| All 400 failures | 113 ms | 437 ms |
+
+Version 0.9 repeats the inexpensive scan several times before it pays for the full search, which
+lowers the maximum at the expense of the total.
 
 ## In-process throughput
 
@@ -126,13 +149,10 @@ Calls per second on one thread:
 
 | Workload | Archipelago, by key | Archipelago, by handle | Labels, by key | Labels, by integer |
 |---|---|---|---|---|
-| Fraud | 1,037,942 | 1,864,525 | 1,115,154 | **2,937,311** |
-| Fleet | 1,556,915 | 2,898,207 | 1,385,773 | **3,888,898** |
-| Outage | 1,104,476 | **1,979,691** | 380,832 | 541,443 |
-
-Version 0.8 stores the deadline in the link record instead of the lookup table, which reduces
-memory at the cost of one more memory access per renewal. In direct comparison, version 0.7 was
-6 to 35% faster in the fraud and fleet workloads.
+| Fraud | 1,747,099 | 3,041,009 | 1,505,561 | **3,583,799** |
+| Fleet | 1,991,863 | 4,244,690 | 1,718,860 | 4,353,027 |
+| Outage | 1,457,848 | **2,230,977** | 400,011 | 516,088 |
+| Alerts | **550,070** | 518,146 | 144,211 | 151,316 |
 
 ## Neighborhood queries
 
@@ -141,13 +161,13 @@ in microseconds:
 
 | Operation | Archipelago | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Link lookup | 36 | **34** | 209 | 61 |
-| List neighbors | 54 | **47** | 157 | 65 |
-| Nodes at distance 2 | **245** | 317 | 690 | 351 |
-| Shortest path | **203** | not supported | 984 | not measured |
-| Durable insertion | 193 | **182** | not measured | 232 |
-| Bulk load, s | 1.2 | 3.0 | 8.2 | **0.6** |
-| Space, MB | 45 | **16** | 166 | 59 (disk) |
+| Link lookup | **41** | 44 | 210 | 67 |
+| List neighbors | **49** | 50 | 179 | 73 |
+| Nodes at distance 2 | **167** | 291 | 621 | 254 |
+| Shortest path | **145** | not supported | 743 | not measured |
+| Durable insertion | 147 | 165 | not measured | **142** |
+| Bulk load, s | 0.8 | 2.1 | 8.0 | **0.7** |
+| Space, MB | 43 | **16** | 233 | 59 (disk) |
 
 For distance 2, Archipelago returns the keys of all nodes, the other systems only their number.
 Redis stores plain sets here. "Durable" means synced to disk before the reply.
@@ -158,31 +178,41 @@ A 500 × 500 grid with diagonals: 250,000 nodes, 997,002 links, each with a rand
 
 | System | MB | Bytes per link | Load, s |
 |---|---|---|---|
-| Redis, `used_memory_dataset` | 29 | 30 | 7.2 |
-| Redis, resident | **77** | **77** | 7.2 |
-| Archipelago, resident | 109 | 109 | **3.5** |
-| FalkorDB, resident, without deadlines | 208 | 208 | 23.0 |
-| PostgreSQL, labels, on disk | 211 | 211 | 7.1 |
+| Redis, `used_memory_dataset` | 29 | 30 | 6.4 |
+| Redis, resident | **77** | **78** | 6.4 |
+| Archipelago, resident | 110 | 110 | **2.6** |
+| FalkorDB, resident, without deadlines | 206 | 207 | 21.6 |
+| PostgreSQL, labels, on disk | 211 | 211 | 5.9 |
 
-With 1,000,000 nodes and 3,994,002 links, Archipelago uses 412 MB. Version 0.7 used 177 MB in
-the first configuration.
+With 1,000,000 nodes and 3,994,002 links, Archipelago uses 410 MB.
+
+## Conditions
+
+8 clients add 5,000 links each among 20,000 nodes, 100 of which are preferred. No island may exceed
+200 nodes.
+
+| Method | Round trips per link | Links per second | Islands above the limit | Largest island |
+|---|---|---|---|---|
+| Query both islands, then link | 2.4 | 67,951 | 6 | 237 |
+| `LINK ... IF size <= 200` | 1.0 | 122,403 | 0 | 200 |
+
+The first method fails when another client changes an island between the query and the link.
 
 ## Tail latency during mass expiry
 
 807,302 links, of which 202,499 expire at once, while a second client sends queries:
 
-| | 0.7 (10 runs) | 0.8 (3 runs) |
-|---|---|---|
-| Slowest query | 4 to 13 ms in 7 runs, 52 to 88 ms in 3 | 4, 7 and 93 ms |
-| 99th percentile | 1.1 to 1.6 ms | 1.1 to 1.2 ms |
-| Time until all links are removed | 0.3 to 0.5 s | 0.2 to 0.5 s |
+| | 0.7 (10 runs) | 0.8 (3 runs) | 0.9 (22 runs) |
+|---|---|---|---|
+| Slowest query | 4 to 13 ms in 7 runs, 52 to 88 ms in 3 | 4, 7 and 93 ms | 5 to 17 ms |
 
-The long pauses appear to be caused by single deletions that require a long replacement search,
-which cannot be divided into batches. This has not been confirmed by profiling.
+Profiling showed that each long pause of version 0.8 was a single full replacement search, which moved
+50,000 to 88,000 links to the next level one at a time. In version 0.9, the preceding scan is long
+enough to avoid most of these searches, and the remaining ones copy the tree as a whole.
 
 ## Concurrent clients
 
-8 clients, pipelines of 16 requests: 788,535 (fraud), 963,259 (fleet) and 616,239 (outage) calls
+8 clients, pipelines of 16 requests: 967,046 (fraud), 1,012,022 (fleet) and 695,938 (outage) calls
 per second.
 
 ## Replication
@@ -191,12 +221,12 @@ All servers and clients share two cores. One client inserts links with `--sync a
 
 | Configuration | p50, us | p99, us | Visible on follower, p50, us |
 |---|---|---|---|
-| No follower | 153 | 768 | |
-| 1 follower | 194 | 1,024 | 234 |
-| 1 follower, `--confirm 1` | 245 | 1,230 | 284 |
+| No follower | 140 | 296 | |
+| 1 follower | 196 | 439 | 236 |
+| 1 follower, `--confirm 1` | 232 | 519 | 274 |
 
 Network round trips between machines are additional. A new follower of 1,048,576 nodes is ready
-after 1.1 s from a snapshot.
+after 0.9 s from a snapshot.
 
 ## Sharding
 
@@ -206,12 +236,12 @@ server.
 
 | Configuration | One server, s | Coordinator, s | Busiest shard, s | Estimated speedup |
 |---|---|---|---|---|
-| No sharding | 1.93 | | | 1.0 |
-| 4 shards, by location | | 0.54 | 0.79 | 2.4 |
-| 8 shards, by location | | 0.58 | 0.57 | 3.3 |
-| 8 shards, random | | 1.38 | 0.83 | 1.4 |
+| No sharding | 1.91 | | | 1.0 |
+| 4 shards, by location | | 0.58 | 0.78 | 2.4 |
+| 8 shards, by location | | 0.63 | 0.60 | 3.0 |
+| 8 shards, random | | 1.44 | 0.87 | 1.3 |
 
 ## Compaction
 
-1,000,000 nodes and links, one client writing during compaction: 1.2 s for the compaction,
+Version 0.8, 1,000,000 nodes and links, one client writing during compaction: 1.2 s for the compaction,
 slowest write 4.8 ms, peak memory 422 MB against 165 MB in normal operation.

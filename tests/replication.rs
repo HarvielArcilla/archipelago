@@ -68,6 +68,7 @@ impl Client {
         let line = line.trim_end();
         let n = || line[1..].parse::<usize>().unwrap();
         Ok(match line.as_bytes()[0] {
+            b'$' if line == "$-1" => "nil".to_owned(),
             b'$' => {
                 let mut body = vec![0; n() + 2];
                 self.0.read_exact(&mut body)?;
@@ -913,4 +914,104 @@ fn shards_and_coordinators_fail_over() {
     for dir in [dir_c, dir_d, dir_s, dir_t] {
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Sends commands on one connection and returns the answers.
+fn talk(address: &str, commands: &[&str]) -> Vec<String> {
+    let mut client = Client::new(address).unwrap();
+    commands.iter().map(|c| client.ask(c).unwrap()).collect()
+}
+
+#[test]
+fn conditions_and_transactions_over_the_network() {
+    let [(d1, a1), (d2, a2)] = places("transactions");
+    let flags = ["--counters", "exposed,secret", "--manual-clock"];
+    let mut leader = Server::start(&d1, &a1, &flags);
+    let follower = Server::start(&d2, &a2, &["--follow", &a1, "--manual-clock"]);
+
+    // A rule about what may never be connected.
+    leader.ask("SET web exposed 1");
+    leader.ask("SET payroll secret 1");
+    let rule = "IF exposed = 0";
+    assert_eq!(leader.ask(&format!("LINK payroll db EX 9 {rule}")), ":1");
+    assert_eq!(leader.ask(&format!("LINK db web EX 9 {rule}")), "nil");
+    assert_eq!(leader.ask("CONNECTED payroll web"), ":0");
+    assert_eq!(leader.ask("LINKED db web"), ":0");
+    assert_eq!(leader.ask("CHECK db exposed = 0 size <= 2"), ":1");
+    assert_eq!(leader.ask("CHECK db size >= 3"), ":0");
+    assert_eq!(leader.ask("CHECK nothing size = 0"), ":1");
+    // Renewals have to follow it, too.
+    assert_eq!(leader.ask("LINK db payroll EX 20 IF size <= 2"), ":0");
+    assert_eq!(leader.ask("PTTL db payroll"), ":20000");
+    assert_eq!(leader.ask("LINK db payroll EX 30 IF size <= 1"), "nil");
+    assert_eq!(leader.ask("PTTL db payroll"), ":20000");
+    for wrong in ["IF", "IF size <= x", "IF size < 3", "IF size <=", "IF nothing = 1", "FOR 3"] {
+        assert!(leader.ask(&format!("LINK db web EX 9 {wrong}")).starts_with("-ERR"), "{wrong}");
+    }
+
+    // Doing it twice is the same as doing it once.
+    assert_eq!(talk(&a1, &["SET web exposed 5", "SET web exposed 5"]), [":0", ":0"]);
+    assert!(leader.ask("ISLAND web").contains("exposed :5"));
+    assert_eq!(leader.ask("SET web exposed 7 IF exposed <= 6"), "nil");
+    assert_eq!(leader.ask("ADD web exposed -4 IF exposed >= 1"), ":0");
+
+    // A transaction, with questions in between.
+    let got = talk(
+        &a1,
+        &["MULTI", "LINK a b", "LINK b c", "CONNECTED a c", "UNLINK a b", "CONNECTED a c", "EXEC"],
+    );
+    assert_eq!(got[..2], ["+OK", "+QUEUED"]);
+    assert_eq!(got[6], ":1 :1 :1 :1 :0");
+    assert_eq!(leader.ask("CONNECTED b c"), ":1");
+    assert!(leader.ask("ISLAND a").is_empty(), "nothing holds it");
+
+    // One that fails leaves nothing behind, whatever the reason.
+    level(&leader, &follower);
+    let before = (view(&a1), leader.info("position"), leader.ask("CHANGES 0 1000"));
+    let nothing = talk(&a1, &["MULTI", "LINK a b", "SET a secret 3", "CHECK a size <= 1", "EXEC"]);
+    assert_eq!(nothing[4], "nil");
+    let nothing = talk(&a1, &["MULTI", "LINK a b", "LINK a web IF size <= 2", "EXEC"]);
+    assert_eq!(nothing[3], "nil");
+    let nothing = talk(&a1, &["MULTI", "UNLINK b c", "LINK x x", "EXEC"]);
+    assert!(nothing[3].starts_with("-ERR command 2: cannot link"), "{nothing:?}");
+    let nothing = talk(&a1, &["MULTI", "UNLINK b c", "MEMBERS b x", "EXEC"]);
+    assert!(nothing[3].starts_with("-ERR command 2: the limit"), "{nothing:?}");
+    let nothing = talk(&a1, &["MULTI", "UNLINK b c", "COMPACT", "EXEC"]);
+    assert!(nothing[2].starts_with("-ERR") && nothing[3].starts_with("-EXECABORT"));
+    assert_eq!(talk(&a1, &["MULTI", "UNLINK b c", "DISCARD", "EXEC"])[2], "+OK");
+    talk(&a1, &["MULTI", "UNLINK b c"]); // It hangs up.
+    let dry = ["MULTI DRY", "UNLINK b c", "CONNECTED b c", "ISLAND payroll", "EXEC"];
+    let tried = talk(&a1, &dry);
+    assert!(tried[4].starts_with(":1 :0 id"), "{tried:?}");
+    assert_eq!(before, (view(&a1), leader.info("position"), leader.ask("CHANGES 0 1000")));
+
+    // A follower can try things out, and stays the same as its leader.
+    assert_eq!(talk(&a2, &dry)[4], tried[4]);
+    assert!(talk(&a2, &["MULTI", "UNLINK b c", "EXEC"])[2].starts_with("-READONLY"));
+    let mut rng = Rng(5);
+    let mut clock = 0;
+    for _ in 0..20 {
+        let calls = traffic(&mut rng, &mut clock, 100);
+        let calls = calls.lines().filter(|c| !c.starts_with("ADVANCE") && !c.starts_with("ADD"));
+        let mut trial = vec!["MULTI DRY"];
+        trial.extend(calls.clone());
+        trial.push("EXEC");
+        let tried = talk(&a2, &trial).pop().unwrap();
+        trial[0] = "MULTI";
+        assert_eq!(talk(&a1, &trial).pop().unwrap(), tried, "it said so");
+        leader.ask(&format!("ADVANCE {clock}"));
+        level(&leader, &follower);
+    }
+
+    // It survives a crash whole.
+    let before = view(&a1);
+    leader.kill();
+    let leader = Server::start(&d1, &a1, &flags);
+    // Only the log has grown, since a server notes that it leads.
+    let data = |mut v: Vec<String>| {
+        v.retain(|l| !l.starts_with("position:"));
+        v
+    };
+    assert_eq!(data(view(&a1)), data(before));
+    drop(leader);
 }

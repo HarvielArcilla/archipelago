@@ -13,7 +13,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// An entry of a walk: a vertex id, or an arc id with [`ARC`] set.
 pub(crate) type Entry = u32;
 pub(crate) const ARC: u32 = 1 << 31;
-const MARK: u32 = 1 << 30;
+pub(crate) const MARK: u32 = 1 << 30;
 /// Vertex and arc ids are below this.
 pub(crate) const MAX_ID: u32 = 1 << 30;
 
@@ -905,6 +905,54 @@ impl<T: Total, P: Table> Tours<T, P> {
             kids[..n].iter().for_each(|k| self.take_apart(k & (MAX_ID - 1), walk));
         }
         self.free_block(b);
+    }
+
+    /// The walk of the tree at `root`, marks included.
+    pub fn walk(&self, root: Block) -> Vec<u32> {
+        let mut walk = Vec::with_capacity(3 * self.size(root) as usize);
+        self.read(root, &mut walk);
+        walk
+    }
+
+    fn read(&self, b: Block, walk: &mut Vec<u32>) {
+        if self.nodes[b as usize].height == 0 {
+            walk.extend(self.slots(b));
+        } else {
+            self.slots(b).iter().for_each(|s| self.read(s & (MAX_ID - 1), walk));
+        }
+    }
+
+    /// Takes `mark` off everything under `b`.
+    pub fn clear_marks(&mut self, b: Block, mark: u8) {
+        let Node { any, height, .. } = self.nodes[b as usize];
+        if any & mark == 0 {
+            return;
+        }
+        self.nodes[b as usize].any = any & !mark;
+        if height == 0 {
+            let marked = |s: &&mut u32| Self::is_marked(**s, mark);
+            self.slots_mut(b).iter_mut().filter(marked).for_each(|s| *s &= !MARK);
+        } else {
+            self.slots_mut(b).iter_mut().for_each(|s| *s &= !((mark as u32) << 30));
+            for i in 0..self.nodes[b as usize].len as usize {
+                self.clear_marks(self.slots(b)[i] & (MAX_ID - 1), mark);
+            }
+        }
+    }
+
+    /// Makes one tree out of a walk, in place of all trees that hold parts of it.
+    pub fn replace(&mut self, walk: &[u32]) {
+        let vertices = walk.iter().filter(|&s| s & ARC == 0).map(|s| s & !MARK);
+        let mut old: Vec<Block> =
+            vertices.filter(|&v| self.holds(v)).map(|v| self.root(v)).collect();
+        old.sort_unstable();
+        old.dedup();
+        let mut parts = Vec::new();
+        for root in old {
+            self.take_apart(root, &mut parts);
+        }
+        debug_assert!(parts.len() <= walk.len());
+        self.build(walk);
     }
 
     /// Removes arc `e`, the first entry under `root`. Returns the new root.

@@ -21,7 +21,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const MAGIC: &[u8; 8] = b"ARCHIP06";
+const MAGIC: &[u8; 8] = b"ARCHIP07";
+/// The version before had no batches, and is the same apart from that.
+const MAGIC_BEFORE: &[u8; 8] = b"ARCHIP06";
 
 /// One change to the engine, in terms of vertex numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +145,24 @@ fn put_op(out: &mut Vec<u8>, op: &Op) {
             out.push(5);
             [b.term, b.id, b.at].iter().for_each(|x| out.extend(x.to_le_bytes()));
         }
+    }
+}
+
+/// The operations of a call that is not over.
+#[derive(Default)]
+pub(crate) struct Batch(Vec<u8>);
+
+impl Batch {
+    pub fn put(&mut self, ops: &[Op]) {
+        ops.iter().for_each(|op| put_op(&mut self.0, op));
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
     }
 }
 
@@ -308,6 +328,7 @@ impl Snapshot {
         let name = path.display();
         let body = bytes
             .strip_prefix(MAGIC)
+            .or_else(|| bytes.strip_prefix(MAGIC_BEFORE))
             .ok_or_else(|| bad(format!("{name} is not from this version of Archipelago")))?;
         frame(&mut Cursor(body))
             .and_then(Snapshot::decode)
@@ -324,20 +345,25 @@ pub(crate) struct Found {
     pub discarded: u64,
 }
 
-/// Every operation in a log, in order.
-pub(crate) fn each_op(log: &[u8], mut f: impl FnMut(Op)) {
+/// Every operation in a log, in order, and `None` at the end of each call.
+pub(crate) fn each_op(log: &[u8], mut f: impl FnMut(Option<Op>)) {
     let mut c = Cursor(log);
     while let Some(payload) = frame(&mut c) {
         let mut c = Cursor(payload);
         while let Some(op) = get_op(&mut c) {
-            f(op);
+            f(Some(op));
         }
+        f(None);
     }
 }
 
 /// The most links that one [`Op::Drop`] can have.
 pub(crate) const MAX_DROP: usize = 4096;
-const MAX_FRAME: usize = 8 * MAX_DROP + 100;
+/// The most bytes that the operations of one batch can take.
+pub(crate) const MAX_BATCH: usize = 1 << 20;
+const MAX_FRAME: usize = MAX_BATCH;
+/// Followers take in about this much at a time.
+const PIECE: usize = 8 * MAX_DROP + 100;
 
 /// How many bytes at the start of `bytes` are whole frames. Fails if a frame is
 /// damaged rather than incomplete.
@@ -363,7 +389,7 @@ pub(crate) fn pieces(mut frames: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         let mut end = 0;
         while let Some(len) = Cursor(&frames[end..]).u32() {
-            if end > 0 && end + len as usize > MAX_FRAME {
+            if end > 0 && end + len as usize > PIECE {
                 break;
             }
             end += 8 + len as usize;
@@ -574,11 +600,20 @@ impl Log {
     /// Adds one call. Calls that run at the same time may land in any order, so
     /// they must be ones whose order does not matter. Lean: renew_comm.
     pub fn append(&self, ops: &[Op]) {
+        self.append_call(|buffer| ops.iter().for_each(|op| put_op(buffer, op)));
+    }
+
+    /// Adds one call whose operations are in `batch`.
+    pub fn append_batch(&self, batch: &Batch) {
+        self.append_call(|buffer| buffer.extend(&batch.0));
+    }
+
+    fn append_call(&self, put: impl FnOnce(&mut Vec<u8>)) {
         let tail = &mut *self.tail();
         let buffer = &mut tail.bytes;
         let start = buffer.len();
         buffer.extend([0; 8]);
-        ops.iter().for_each(|op| put_op(buffer, op));
+        put(buffer);
         let payload = &buffer[start + 8..];
         let (len, crc) = (payload.len() as u32, crc32(payload));
         buffer[start..start + 4].copy_from_slice(&len.to_le_bytes());

@@ -44,7 +44,7 @@ pub use graph::{Change, IslandId};
 use keys::Keys;
 use lineage::{Branch, Offer, Place};
 pub use log::Unsaved;
-use log::{Log, Op, Past, Snapshot};
+use log::{Batch, Log, Op, Past, Snapshot};
 use std::path::Path;
 use std::time::Duration;
 
@@ -83,6 +83,8 @@ pub enum Error {
     SelfLink(String),
     /// A lifetime must be at least one millisecond.
     ZeroLifetime,
+    /// A transaction has more changes than fit.
+    TooLong,
     /// No counter has this name.
     NoSuchCounter(String),
     /// Totals of this size might not fit in 64 bits.
@@ -105,6 +107,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::SelfLink(k) => write!(f, "cannot link {k:?} to itself"),
             Error::ZeroLifetime => write!(f, "a lifetime must be at least one millisecond"),
+            Error::TooLong => write!(f, "too many changes for one transaction"),
             Error::NoSuchCounter(c) => write!(f, "no counter is named {c:?}"),
             Error::TooLarge => write!(f, "the total would be too large"),
             Error::TooFar => write!(f, "that takes looking at more links than the limit"),
@@ -131,6 +134,55 @@ impl From<std::io::Error> for Error {
 pub struct Handle {
     id: u32,
     freed: u32,
+}
+
+/// How a [`Condition`] compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    /// `<=`
+    AtMost,
+    /// `>=`
+    AtLeast,
+    /// `=`
+    Equal,
+}
+
+/// Something an island has to satisfy, such as `size <= 500`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Condition<'a> {
+    /// `"size"`, or the name of a counter.
+    pub what: &'a str,
+    /// How it compares with `value`.
+    pub compare: Compare,
+    /// What to compare with.
+    pub value: i64,
+}
+
+impl<'a> Condition<'a> {
+    /// `what <= value`
+    pub fn at_most(what: &'a str, value: i64) -> Self {
+        Condition { what, compare: Compare::AtMost, value }
+    }
+    /// `what >= value`
+    pub fn at_least(what: &'a str, value: i64) -> Self {
+        Condition { what, compare: Compare::AtLeast, value }
+    }
+    /// `what = value`
+    pub fn equal(what: &'a str, value: i64) -> Self {
+        Condition { what, compare: Compare::Equal, value }
+    }
+}
+
+/// The size and the totals of an island.
+#[derive(Clone, Copy, Default)]
+struct Measure(i64, graph::Counts);
+
+impl Measure {
+    /// Those of two islands joined. Lean: guard_is_exact.
+    fn plus(self, other: Self) -> Self {
+        // No total can overflow, see `Engine::can_add`.
+        Measure(self.0 + other.0, std::array::from_fn(|i| self.1[i] + other.1[i]))
+    }
 }
 
 /// What is known about an island without listing it.
@@ -172,7 +224,24 @@ pub struct Archipelago {
     /// shard.
     news: Vec<shard::Item>,
     log: Option<Log>,
+    /// The changes of a transaction that is not over.
+    batch: Option<Batch>,
     discarded: u64,
+}
+
+/// Several calls that take effect together or not at all. See
+/// [`Archipelago::transact`].
+pub struct Transaction<'a> {
+    pub(crate) db: &'a mut Archipelago,
+    start: Option<Start>,
+}
+
+/// What a database was like before some changes.
+struct Start {
+    mark: engine::Mark,
+    changes: u64,
+    batch: usize,
+    outermost: bool,
 }
 
 impl Archipelago {
@@ -184,6 +253,9 @@ impl Archipelago {
         if names.len() != options.counters.len() || names.len() > MAX_COUNTERS {
             let why = format!("counters need different names, and at most {MAX_COUNTERS} fit");
             return Err(Error::Options(why));
+        }
+        if names.iter().any(|n| n == "size" || n == "id") {
+            return Err(Error::Options("a counter cannot be named \"size\" or \"id\"".into()));
         }
         if options.hub_limit == Some(0) {
             return Err(Error::Options("a hub limit must be at least 1".into()));
@@ -198,6 +270,7 @@ impl Archipelago {
             ahead: 0,
             news: Vec::new(),
             log: None,
+            batch: None,
             discarded: 0,
         })
     }
@@ -252,6 +325,7 @@ impl Archipelago {
             ahead: 0,
             news: Vec::new(),
             log: None,
+            batch: None,
             discarded: 0,
         }
     }
@@ -259,7 +333,10 @@ impl Archipelago {
     /// Applies whole frames of a log. Lean: catch_up.
     fn replay(&mut self, frames: &[u8]) -> Vec<Change> {
         let mut out = Vec::new();
-        log::each_op(frames, |op| self.apply(op, &mut out));
+        log::each_op(frames, |op| match op {
+            Some(op) => self.apply(op, &mut out),
+            None => self.settle(),
+        });
         self.changes += out.len() as u64;
         out
     }
@@ -400,20 +477,122 @@ impl Archipelago {
                 self.news.push((added, name(u), name(v)));
             }
         }
+    }
+
+    /// Ends a call. Whatever it left without links and counts is forgotten.
+    fn settle(&mut self) {
+        self.engine.settle();
+        self.drop_keys();
+    }
+
+    fn drop_keys(&mut self) {
         while let Some(v) = self.engine.take_forgotten() {
             self.keys.remove(v);
         }
     }
 
-    /// Logs and applies one call's operations.
+    /// Logs and applies one call's operations, or a part of a transaction's.
     fn run(&mut self, ops: &[Op]) -> Vec<Change> {
-        if let Some(log) = &self.log {
+        if let Some(batch) = &mut self.batch {
+            batch.put(ops);
+        } else if let Some(log) = &self.log {
             log.append(ops);
         }
         let mut out = Vec::new();
         ops.iter().for_each(|op| self.apply(*op, &mut out));
         self.changes += out.len() as u64;
+        if self.batch.is_none() {
+            self.settle();
+        }
         out
+    }
+
+    /// From here on, changes are only tried out. What follows must not move the
+    /// clock. Starts can be nested.
+    fn begin(&mut self) -> Start {
+        let mark = self.engine.begin();
+        let outermost = self.batch.is_none();
+        let batch = self.batch.get_or_insert_default().len();
+        Start { mark, changes: self.changes, batch, outermost }
+    }
+
+    /// Keeps all changes since `start`, as one call.
+    fn keep(&mut self, start: Start) {
+        self.engine.keep(start.mark);
+        if !start.outermost {
+            return; // It is part of a larger one.
+        }
+        let batch = self.batch.take().expect("there was a start");
+        if let Some(log) = self.log.as_ref().filter(|_| batch.len() > 0) {
+            log.append_batch(&batch);
+        }
+        self.settle();
+    }
+
+    /// Takes back all changes since `start`.
+    fn undo(&mut self, start: Start) {
+        self.engine.undo(start.mark);
+        self.changes = start.changes;
+        self.drop_keys();
+        match &mut self.batch {
+            Some(batch) if !start.outermost => batch.truncate(start.batch),
+            batch => *batch = None,
+        }
+    }
+
+    /// Runs `f`, whose changes all take effect if it returns `Ok`, and none if it
+    /// returns `Err`. After a crash, too, there are either all or none.
+    ///
+    /// Within a transaction, a thing without links and counts lasts until the
+    /// end. The clock stands still.
+    ///
+    /// ```
+    /// # use archipelago::{Archipelago, Condition, Options};
+    /// # let mut db = Archipelago::in_memory(Options::default())?;
+    /// db.link("app", "rack:1")?;
+    /// // Move the app, but only if the island ends up with at most 500 things.
+    /// let moved = db.transact(|tx| {
+    ///     tx.unlink("app", "rack:1");
+    ///     tx.link("app", "rack:2")?;
+    ///     Ok::<_, archipelago::Error>(tx.check("app", &[Condition::at_most("size", 500)])?)
+    /// })?;
+    /// assert!(moved && db.linked("app", "rack:2"));
+    /// # Ok::<(), archipelago::Error>(())
+    /// ```
+    pub fn transact<T, E: From<Error>>(
+        &mut self,
+        f: impl FnOnce(&mut Transaction) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let start = Some(self.begin());
+        let mut tx = Transaction { db: self, start };
+        let done = f(&mut tx)?;
+        if tx.db.batch.as_ref().is_some_and(|b| b.len() > log::MAX_BATCH) {
+            return Err(Error::TooLong.into());
+        }
+        if let Some(start) = tx.start.take() {
+            tx.db.keep(start);
+        }
+        Ok(done)
+    }
+
+    /// Runs `f` and takes back all its changes, to find out what would happen.
+    ///
+    /// ```
+    /// # use archipelago::{Archipelago, Options};
+    /// # let mut db = Archipelago::in_memory(Options::default())?;
+    /// db.link("home", "line:1")?;
+    /// db.link("line:1", "plant")?;
+    /// // Would the home still have power without line 1?
+    /// let powered = db.dry_run(|tx| {
+    ///     tx.unlink("line:1", "plant");
+    ///     tx.connected("home", "plant")
+    /// });
+    /// assert!(!powered && db.connected("home", "plant"));
+    /// # Ok::<(), archipelago::Error>(())
+    /// ```
+    pub fn dry_run<T>(&mut self, f: impl FnOnce(&mut Transaction) -> T) -> T {
+        let start = Some(self.begin());
+        f(&mut Transaction { db: self, start })
     }
 
     /// The number for each key, which a new one is about to get.
@@ -435,7 +614,8 @@ impl Archipelago {
             return Err(Error::SelfLink(a.to_owned()));
         }
         let ids = self.number([a, b])?;
-        if self.renew_until(ids, deadline) {
+        // A transaction has to know about it.
+        if self.batch.is_none() && self.renew_until(ids, deadline) {
             return Ok(Vec::new());
         }
         if self.engine.link_count() >= tour::MAX_ID as usize / 2 {
@@ -477,6 +657,99 @@ impl Archipelago {
     pub fn link_for(&mut self, a: &str, b: &str, lifetime: Duration) -> Result<Vec<Change>, Error> {
         let deadline = self.deadline(lifetime)?;
         self.link_until(a, b, deadline)
+    }
+
+    /// Links `a` and `b`, or renews the link, only if the island that results
+    /// satisfies all conditions. If a hub keeps them apart, both islands have to.
+    /// Returns `None` if nothing has changed because one does not. Without a
+    /// lifetime, the link does not expire.
+    pub fn link_if(
+        &mut self,
+        a: &str,
+        b: &str,
+        lifetime: Option<Duration>,
+        conditions: &[Condition],
+    ) -> Result<Option<Vec<Change>>, Error> {
+        let deadline = lifetime.map_or(Ok(FOREVER), |life| self.deadline(life))?;
+        if a == b {
+            return Err(Error::SelfLink(a.to_owned()));
+        }
+        let ends = [self.keys.get(a), self.keys.get(b)];
+        let linked = matches!(ends, [Some(u), Some(v)] if self.engine.deadline(u, v).is_some());
+        if !linked && self.engine.meets_hub(ends) {
+            // Many links may come or go, so try.
+            let start = self.begin();
+            let result = self.link_until(a, b, deadline).and_then(|changes| {
+                let good = self.check(a, conditions)? && self.check(b, conditions)?;
+                Ok(good.then_some(changes))
+            });
+            if let Ok(Some(_)) = result {
+                self.keep(start);
+            } else {
+                self.undo(start);
+            }
+            return result;
+        }
+        let good = if linked {
+            self.check(a, conditions)? && self.check(b, conditions)?
+        } else {
+            let island =
+                |end: Option<u32>| end.map_or(Measure(1, [0; MAX_COUNTERS]), |v| self.measure(v));
+            let [u, v] = ends;
+            let same = matches!(ends, [Some(u), Some(v)] if self.same_island(u, v));
+            let whole = if same { island(u) } else { island(u).plus(island(v)) };
+            self.satisfies(whole, conditions)?
+        };
+        if !good {
+            return Ok(None);
+        }
+        self.link_until(a, b, deadline).map(Some)
+    }
+
+    fn same_island(&self, u: u32, v: u32) -> bool {
+        u == v || self.engine.graph().root(u) == self.engine.graph().root(v)
+    }
+
+    fn measure(&self, v: u32) -> Measure {
+        let graph = self.engine.graph();
+        let root = graph.root(v);
+        Measure(graph.size(root) as i64, graph.totals(root))
+    }
+
+    fn satisfies(&self, island: Measure, conditions: &[Condition]) -> Result<bool, Error> {
+        let mut good = true;
+        for c in conditions {
+            let is = match c.what {
+                "size" => island.0,
+                counter => island.1[self.counter(counter)?],
+            };
+            good &= match c.compare {
+                Compare::AtMost => is <= c.value,
+                Compare::AtLeast => is >= c.value,
+                Compare::Equal => is == c.value,
+            };
+        }
+        Ok(good)
+    }
+
+    /// Whether the island of `key` satisfies all conditions. An unknown key counts
+    /// as an island of size 0.
+    pub fn check(&self, key: &str, conditions: &[Condition]) -> Result<bool, Error> {
+        let island = self.keys.get(key).map_or(Measure::default(), |v| self.measure(v));
+        self.satisfies(island, conditions)
+    }
+
+    /// Renews the link between `a` and `b` if there is one and its islands satisfy
+    /// all conditions. Returns whether it did.
+    pub(crate) fn renew_if(
+        &self,
+        a: &str,
+        b: &str,
+        lifetime: Duration,
+        conditions: &[Condition],
+    ) -> Result<bool, Error> {
+        let good = self.linked(a, b) && self.check(a, conditions)? && self.check(b, conditions)?;
+        Ok(good && self.renew(a, b, lifetime)?)
     }
 
     /// Renews the link between `a` and `b` if there is one, and returns whether
@@ -549,23 +822,45 @@ impl Archipelago {
         Ok(())
     }
 
-    /// Adds `amount` to a counter of `key` only if the island's total stays
-    /// within `limit`. Returns whether it did. One limit thus covers a whole
+    /// Adds `delta` like [`add`](Self::add), but only if the island then satisfies
+    /// all conditions. Returns whether it did. One limit can thus cover a whole
     /// island, however many accounts it hides behind.
-    pub fn spend(
+    pub fn add_if(
         &mut self,
         key: &str,
         counter: &str,
-        amount: i64,
-        limit: i64,
+        delta: i64,
+        conditions: &[Condition],
     ) -> Result<bool, Error> {
         let c = self.counter(counter)?;
-        let graph = self.engine.graph();
-        let spent = self.keys.get(key).map_or(0, |v| graph.totals(graph.root(v))[c]);
-        if spent.checked_add(amount).is_none_or(|t| t > limit) {
+        let mut island =
+            self.keys.get(key).map_or(Measure(1, [0; MAX_COUNTERS]), |v| self.measure(v));
+        // Too large for 64 bits is an error, as it is without conditions.
+        island.1[c] = island.1[c].checked_add(delta).ok_or(Error::TooLarge)?;
+        if !self.satisfies(island, conditions)? {
             return Ok(false);
         }
-        self.add(key, counter, amount).map(|()| true)
+        self.add(key, counter, delta).map(|()| true)
+    }
+
+    /// Sets a counter of `key`. Unlike [`add`](Self::add), doing it twice is the
+    /// same as doing it once.
+    pub fn set(&mut self, key: &str, counter: &str, value: i64) -> Result<(), Error> {
+        let delta = self.delta_to(key, counter, value)?;
+        self.add(key, counter, delta)
+    }
+
+    /// What to add to a counter of `key` to make it `value`.
+    pub(crate) fn delta_to(&self, key: &str, counter: &str, value: i64) -> Result<i64, Error> {
+        let c = self.counter(counter)?;
+        let old = self.keys.get(key).map_or(0, |v| self.engine.graph().counts(v)[c]);
+        value.checked_sub(old).ok_or(Error::TooLarge)
+    }
+
+    /// The value of a counter of `key` alone, or `None` if either is unknown.
+    pub fn count(&self, key: &str, counter: &str) -> Option<i64> {
+        let c = self.counter(counter).ok()?;
+        Some(self.engine.graph().counts(self.keys.get(key)?)[c])
     }
 
     fn pair(&self, a: &str, b: &str) -> Option<(u32, u32)> {
@@ -574,9 +869,7 @@ impl Archipelago {
 
     /// Whether `a` and `b` are on the same island. False if either is unknown.
     pub fn connected(&self, a: &str, b: &str) -> bool {
-        self.pair(a, b).is_some_and(|(u, v)| {
-            u == v || self.engine.graph().root(u) == self.engine.graph().root(v)
-        })
+        self.pair(a, b).is_some_and(|(u, v)| self.same_island(u, v))
     }
 
     /// Whether `a` and `b` are linked directly.
@@ -768,8 +1061,97 @@ impl Archipelago {
     /// Checks every internal invariant and panics if one is broken. For tests:
     /// it reads the whole database.
     #[doc(hidden)]
-    pub fn check(&self) {
+    pub fn check_all(&self) {
         self.engine.check();
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.db.undo(start);
+        }
+    }
+}
+
+/// The calls that a transaction can make. Each is like that of [`Archipelago`],
+/// and sees what the ones before it have done.
+impl Transaction<'_> {
+    /// See [`Archipelago::link`].
+    pub fn link(&mut self, a: &str, b: &str) -> Result<Vec<Change>, Error> {
+        self.db.link(a, b)
+    }
+    /// See [`Archipelago::link_for`].
+    pub fn link_for(&mut self, a: &str, b: &str, life: Duration) -> Result<Vec<Change>, Error> {
+        self.db.link_for(a, b, life)
+    }
+    /// See [`Archipelago::link_if`].
+    pub fn link_if(
+        &mut self,
+        a: &str,
+        b: &str,
+        lifetime: Option<Duration>,
+        conditions: &[Condition],
+    ) -> Result<Option<Vec<Change>>, Error> {
+        self.db.link_if(a, b, lifetime, conditions)
+    }
+    /// See [`Archipelago::unlink`].
+    pub fn unlink(&mut self, a: &str, b: &str) -> Vec<Change> {
+        self.db.unlink(a, b)
+    }
+    /// See [`Archipelago::add`].
+    pub fn add(&mut self, key: &str, counter: &str, delta: i64) -> Result<(), Error> {
+        self.db.add(key, counter, delta)
+    }
+    /// See [`Archipelago::add_if`].
+    pub fn add_if(
+        &mut self,
+        key: &str,
+        counter: &str,
+        delta: i64,
+        conditions: &[Condition],
+    ) -> Result<bool, Error> {
+        self.db.add_if(key, counter, delta, conditions)
+    }
+    /// See [`Archipelago::set`].
+    pub fn set(&mut self, key: &str, counter: &str, value: i64) -> Result<(), Error> {
+        self.db.set(key, counter, value)
+    }
+    /// See [`Archipelago::check`].
+    pub fn check(&self, key: &str, conditions: &[Condition]) -> Result<bool, Error> {
+        self.db.check(key, conditions)
+    }
+    /// See [`Archipelago::island`].
+    pub fn island(&self, key: &str) -> Option<Island<'_>> {
+        self.db.island(key)
+    }
+    /// See [`Archipelago::connected`].
+    pub fn connected(&self, a: &str, b: &str) -> bool {
+        self.db.connected(a, b)
+    }
+    /// See [`Archipelago::linked`].
+    pub fn linked(&self, a: &str, b: &str) -> bool {
+        self.db.linked(a, b)
+    }
+    /// See [`Archipelago::count`].
+    pub fn count(&self, key: &str, counter: &str) -> Option<i64> {
+        self.db.count(key, counter)
+    }
+    /// See [`Archipelago::links`].
+    pub fn links<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, Duration)> + 'a {
+        self.db.links(key)
+    }
+    /// See [`Archipelago::members`].
+    pub fn members<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
+        self.db.members(key)
+    }
+    /// See [`Archipelago::near`].
+    pub fn near(&self, key: &str, steps: u32, limit: usize) -> Result<Vec<(&str, u32)>, Error> {
+        self.db.near(key, steps, limit)
+    }
+    /// See [`Archipelago::path`].
+    pub fn path(&self, a: &str, b: &str, limit: usize) -> Result<Vec<&str>, Error> {
+        self.db.path(a, b, limit)
     }
 }
 
@@ -921,7 +1303,7 @@ mod tests {
                     if db.linked(&saved.0, &saved.1) {
                         db.link_for(&saved.0, &saved.1, ms(500)).unwrap();
                     }
-                    db.check();
+                    db.check_all();
                 }
                 sizes += slices;
                 if db.linked(&saved.0, &saved.1) {
@@ -982,7 +1364,7 @@ mod tests {
             assert_eq!(db.link_count(), 1);
             while db.expire_some(ms(130), limit).1 {}
             assert!(db.is_empty());
-            db.check();
+            db.check_all();
         }
     }
 
@@ -1000,7 +1382,7 @@ mod tests {
         assert!(highest < 500);
         assert!(db.keys.capacity() <= highest + 2);
         assert!(db.keys.bytes_held() < 60_000, "{}", db.keys.bytes_held());
-        db.check();
+        db.check_all();
         db.advance(Duration::from_secs(1000));
         assert_eq!((db.len(), db.link_count(), db.island_count()), (0, 0, 0));
     }

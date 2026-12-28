@@ -2,14 +2,15 @@
 
 > [!WARNING]
 > **Work in progress.** Archipelago is under active development and is not ready for
-> production use. Version 0.8.0 has no authentication, encryption or automatic failover, and
+> production use. Version 0.9.0 has no authentication, encryption or automatic failover, and
 > no known deployments. File formats and interfaces may change between minor versions. See
 > [Limitations](#limitations).
 
 Archipelago is an in-memory database that maintains the connected components of an
 undirected graph whose edges expire. It supports edge insertion, deletion, renewal and
 expiry, and answers component queries (identity, size, aggregate counters) in
-O(log n) time, independent of component size. It implements the fully dynamic
+O(log n) time, independent of component size. Writes can depend on conditions on the
+resulting component, and transactions can be executed as dry runs. It implements the fully dynamic
 connectivity algorithm of Holm, de Lichtenberg and Thorup [1], with write-ahead logging,
 replication and sharding.
 
@@ -101,10 +102,53 @@ The library does not read the system clock. The caller sets the time with `advan
 
 | Command | Reply | Description |
 |---|---|---|
-| `LINK a b [EX seconds \| PX milliseconds]` | Integer: number of merges and splits | Creates the link, or extends its deadline. Without `EX` or `PX` the link does not expire |
+| `LINK a b [EX seconds \| PX milliseconds] [IF condition ...]` | Integer: number of merges and splits; nil if a condition is not met | Creates the link, or extends its deadline. Without `EX` or `PX` the link does not expire |
 | `UNLINK a b` | Integer: number of merges and splits | Deletes the link. No effect if it does not exist |
-| `ADD key counter delta` | `0` | Adds `delta` to the node's counter |
-| `SPEND key counter amount limit` | `1` if applied, else `0` | Atomically adds `amount` if the resulting island total is at most `limit` |
+| `ADD key counter delta [IF condition ...]` | `0`; nil if a condition is not met | Adds `delta` to the node's counter |
+| `SET key counter value [IF condition ...]` | `0`; nil if a condition is not met | Sets the node's counter. Idempotent, and therefore safe to retry |
+
+### Conditions
+
+A condition consists of `size` or a counter name, one of `<=`, `>=`, `=`, and an integer. All
+conditions of a command must hold.
+
+```console
+> LINK app:7 rack:3 EX 60 IF size <= 500 exposed = 0
+```
+
+Conditions are evaluated on the island that would result from the write, atomically with it. If
+the write leaves its two nodes in different islands, which only a hub can cause, both islands
+must satisfy them. A write whose condition is not met changes nothing.
+
+### Transactions
+
+| Command | Description |
+|---|---|
+| `MULTI` | Starts a transaction. Subsequent commands are queued |
+| `MULTI DRY` | Starts a dry run: `EXEC` returns the replies, and no change is retained |
+| `EXEC` | Executes the queue atomically and returns an array with one reply per command |
+| `DISCARD` | Discards the queue |
+
+A transaction can contain up to 1,000 `LINK`, `UNLINK`, `ADD`, `SET`, `CHECK` and query commands.
+Each command observes the effects of the preceding ones.
+
+- If a condition is not met, including that of a `CHECK`, `EXEC` returns nil and no command
+  takes effect.
+- If a command fails, `EXEC` returns an error that names it, and no command takes effect. This
+  differs from Redis, which does not roll back.
+- A node without links and counters is deleted at the end of the transaction, not within it.
+
+A dry run determines the effect of a failure without causing it:
+
+```console
+> MULTI DRY
+> UNLINK line:7 substation:2
+> ISLAND home:1
+> EXEC
+```
+
+Dry runs can be executed on a follower, which keeps their load off the leader. A transaction
+holds the database lock exclusively for its whole duration.
 
 ### Queries
 
@@ -114,6 +158,7 @@ The library does not read the system clock. The caller sets the time with `advan
 | `CONNECTED a b` | `1` if both nodes are in the same island, else `0` | O(log n) |
 | `LINKED a b` | `1` if the link exists, else `0` | O(1) expected |
 | `PTTL a b` | Remaining lifetime in ms; `-1` if the link does not expire, `-2` if it does not exist | O(1) expected |
+| `CHECK key condition ...` | `1` if the island of the node satisfies all conditions, else `0`. A node that does not exist counts as an island of size 0 | O(log n) |
 | `HUB key` | `1` if the node is a hub, else `0` | O(1) expected |
 | `LINKS key limit` | Up to `limit` pairs of neighbor and remaining lifetime in ms, in unspecified order | O(log n + limit) |
 | `MEMBERS key limit` | Up to `limit` keys of the island, in unspecified order | O(log n + limit) |
@@ -134,8 +179,8 @@ hubs; `NEAR` and `PATH` do not traverse them.
 | `COORDINATOR host:port` | Redirects a shard to another coordinator |
 | `PING` | Replies `PONG` |
 
-A command that returns an error has no effect. Pipelining is supported; transactions, Lua
-scripts and Pub/Sub are not.
+A command that returns an error has no effect. Pipelining is supported; Lua scripts, `WATCH` and
+Pub/Sub are not.
 
 ## Semantics
 
@@ -156,13 +201,13 @@ scripts and Pub/Sub are not.
 | `always` (default) | `fsync` of the log. Concurrent writes share one `fsync` | None |
 | `everysec` | Applied in memory. The log is written about every 10 ms and synced every second | Process crash: about the last 10 ms of writes. System crash: about the last second |
 
-Each call is one log frame, protected by a CRC-32. Recovery loads the latest snapshot,
+Each command or transaction is one log frame, protected by a CRC-32. Recovery loads the latest snapshot,
 replays the log and discards an incomplete final frame. If the log cannot be written, the
 server terminates rather than continue with unlogged state.
 
 ### Isolation
 
-Writes are serialized, and each command is atomic. Queries read a consistent state. A query
+Writes are serialized, and each command and transaction is atomic. Queries read a consistent state. A query
 may observe a write that is not yet durable or not yet confirmed by followers.
 
 ### Change feed
@@ -268,7 +313,7 @@ $ archipelago --dir s1 --listen 10.0.1.2:7400 --coordinator 10.0.1.0:7400 --shar
   the connection after 5 seconds without an answer.
 - **Failure.** While a shard is unreachable, the coordinator retains the last known state.
   On reconnection the shard sends its full forest; additions are applied before removals.
-- **Restrictions.** `--hub-limit` and `NEAR` are not available. `PATH` on the coordinator
+- **Restrictions.** `--hub-limit`, `NEAR` and transactions are not available. `PATH` on the coordinator
   returns a valid path that is not necessarily shortest.
 
 ## Implementation
@@ -296,9 +341,17 @@ longer than the average; see [Performance](#performance).
 - **Trees.** Each spanning tree is stored as an Euler tour [2] in a B-tree [3] with up to 64
   entries per leaf and 32 children per inner block. Every block stores the node count and
   counter totals below it.
-- **Replacement search.** A bounded scan of nearby non-tree links precedes the full search,
-  a variant of the sampling heuristic in [4]. Scans beyond a constant size consume credit
-  accumulated by earlier updates, which preserves the amortized bound.
+- **Replacement search.** A scan of non-tree links that modifies nothing precedes the full
+  search, a variant of the sampling heuristic in [4]. Scans beyond a constant size consume
+  credit accumulated by earlier updates, which preserves the amortized bound. Since a full search
+  costs several times as much per link, it replaces a long scan only once the accumulated cost of
+  long scans equals its price.
+- **Full search.** The examined tree is copied to the next level as a whole, because all its
+  links are at that level or above afterwards.
+- **Undo.** Transactions record the inverse of each step in a journal. Undoing them restores all
+  observable state, including island identifiers; the internal shape of the trees may differ.
+  Conditions on a single link are evaluated from the sizes and totals of both islands, without
+  a journal.
 - **Links.** One 40-byte record holds both ends, the deadline, the level and one
   doubly linked list entry per end. A link belongs to exactly one list per end: the non-tree
   links of its level, or the remaining links. An open-addressing table with 8-byte slots
@@ -327,7 +380,7 @@ The data directory contains `snapshot-N`, the state at the start of generation N
 `length u32 | crc32 u32 | payload`, little-endian. Compaction starts a new log and builds the
 snapshot from the existing files in a background thread. The database lock is held only
 while the log is switched. Files
-written by versions before 0.7 cannot be opened.
+written by versions before 0.7 cannot be opened. Leaders and followers must run the same version.
 
 ### Concurrency
 
@@ -336,7 +389,7 @@ existing links take the lock in shared mode; all other writes take it exclusivel
 
 ## Verification
 
-**Proofs.** [`proofs/Archipelago.lean`](proofs/Archipelago.lean) contains 61 theorems in
+**Proofs.** [`proofs/Archipelago.lean`](proofs/Archipelago.lean) contains 67 theorems in
 Lean 4, without `sorry` and without axioms beyond the standard three. They establish the
 correctness of the individual algorithmic steps on a mathematical model. They do **not**
 verify the Rust implementation, nor the overall O(log² n) bound.
@@ -350,6 +403,9 @@ verify the Rust implementation, nor the overall O(log² n) bound.
 | Linking, cutting and bulk loading preserve Euler tours | `link_is_tour`, `cut_is_tour`, `turn_is_tour`, `build_is_tour`, `keep_is_tour`, `shed_are_tours` |
 | Block totals and tree height | `total_is_of_walk`, `total_of_rest`, `halve_flatten`, `full_is_large`, `trees_are_shallow` |
 | Search credit is never exceeded | `never_overdrawn` |
+| Full searches cost no more than the scans before them | `searches_are_paid_for`, `looks_come_to_an_end` |
+| A tree can be copied to the next level as a whole | `raised_tree_is_whole` |
+| Conditions, undo | `guard_is_exact`, `untouched_islands_stay`, `undo_restores` |
 | Batch expiry | `spares_go_first`, `last_piece_is_closed`, `closed_pieces_are_islands`, `slices_agree`, `slices_stay_between` |
 | Renewals commute, are idempotent and preserve islands | `renew_comm`, `renew_idem`, `renew_keeps_islands` |
 | Timers | `covered_after_renewal`, `sweep_is_exact`, `slot_comes_first`, `wheel_misses_nothing`, `wheel_opens_in_time` |
@@ -362,7 +418,8 @@ verify the Rust implementation, nor the overall O(log² n) bound.
 
 **Tests.** `cargo test` compares randomized operation sequences with a reference model that
 recomputes every answer, truncates and corrupts logs at random positions, and runs server
-processes that are killed during replication and failover. The structures are also tested with
+processes that are killed during replication and failover. Dry runs and failed transactions are
+checked against a second database that never executes them. The structures are also tested with
 reduced block sizes (`RUSTFLAGS="--cfg tiny_blocks"`).
 
 ```console
@@ -384,47 +441,66 @@ each system and all results.
 
 | Operation | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, recursive |
 |---|---|---|---|---|---|
-| Island query, 50,000 nodes | **0.037 ms** | 0.064 ms | 209 ms | 24.4 ms | 343 ms |
-| Island query, 10,000 nodes | **0.037 ms** | 0.080 ms | 33.6 ms | 28.9 ms | 35.8 ms |
-| Island query, at most 725 nodes | **0.036 ms** | 0.067 ms | 0.78 ms | 13.4 ms | 0.79 ms |
-| First correct answer after 25% of 158,802 links expire | **20 ms** | 15.0 s | 121 ms | 84.4 s | 207 ms |
+| Island query, 50,000 nodes | **0.043 ms** | 0.071 ms | 226 ms | 20.7 ms | 259 ms |
+| Island query, 10,000 nodes | **0.042 ms** | 0.095 ms | 31.5 ms | 25.5 ms | 43.3 ms |
+| Island query, at most 725 nodes | **0.044 ms** | 0.074 ms | 0.71 ms | 11.8 ms | 0.86 ms |
+| First correct answer after 25% of 158,802 links expire | **14 ms** | 16.0 s | 132 ms | 85.6 s | 204 ms |
 
 "PostgreSQL, labels" stores a component label per node and relabels the smaller part on a
 split. It is the relevant alternative; the other three traverse the component on each query.
 The label implementation and FalkorDB have no link expiry, so in the last row the client
 deletes the links individually.
 
+**Alert correlation.** Each alert is linked to the hosts, users, addresses and files it concerns,
+and its island is queried immediately. Requests per second, one client:
+
+| Archipelago | PostgreSQL, labels | Redis | PostgreSQL, recursive | FalkorDB |
+|---|---|---|---|---|
+| **22,867** | 3,952 | 141 | 117 | 110 |
+
+The slower systems were stopped after 20 s and completed 1.5 to 52% of the sequence. The simulation
+includes the failure of a shared switch, which joins up to 68,843 nodes into one island. Most
+queries concern this island, which favors Archipelago.
+
+**Conditions.** Eight clients add links while keeping every island at 200 nodes or fewer:
+
+| Method | Round trips per link | Links per second | Islands above the limit |
+|---|---|---|---|
+| Query both islands, then link | 2.4 | 67,951 | 6 |
+| `LINK ... IF size <= 200` | 1.0 | **122,403** | **0** |
+
 **Neighborhood workloads.** 50,000 nodes and 500,000 links that do not expire:
 
 | Operation | Archipelago | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Nodes at distance 2 | **0.245 ms** | 0.317 ms | 0.690 ms | 0.351 ms |
-| Shortest path | **0.203 ms** | not supported | 0.984 ms | not measured |
-| Link lookup | 0.036 ms | **0.034 ms** | 0.209 ms | 0.061 ms |
-| List 20 neighbors | 0.054 ms | **0.047 ms** | 0.157 ms | 0.065 ms |
-| Durable link insertion | 0.193 ms | **0.182 ms** | not measured | 0.232 ms |
-| Bulk load | 1.2 s | 3.0 s | 8.2 s | **0.6 s** |
-| Memory | 45 MB | **16 MB** | 166 MB | 59 MB on disk |
+| Nodes at distance 2 | **0.167 ms** | 0.291 ms | 0.621 ms | 0.254 ms |
+| Shortest path | **0.145 ms** | not supported | 0.743 ms | not measured |
+| Link lookup | **0.041 ms** | 0.044 ms | 0.210 ms | 0.067 ms |
+| List 20 neighbors | **0.049 ms** | 0.050 ms | 0.179 ms | 0.073 ms |
+| Durable link insertion | 0.147 ms | 0.165 ms | not measured | **0.142 ms** |
+| Bulk load | 0.8 s | 2.1 s | 8.0 s | **0.7 s** |
+| Memory | 43 MB | **16 MB** | 233 MB | 59 MB on disk |
 
 **Memory with expiring links.** Resident memory for 250,000 nodes and 997,002 links:
 
 | Redis | Archipelago | FalkorDB | PostgreSQL, labels |
 |---|---|---|---|
-| **77 MB** | 109 MB | 208 MB | 211 MB on disk |
+| **77 MB** | 110 MB | 206 MB | 211 MB on disk |
 
 Redis and FalkorDB store the links without component state, and FalkorDB without deadlines.
-Archipelago used 412 MB for 1,000,000 nodes and 3,994,002 links.
+Archipelago used 410 MB for 1,000,000 nodes and 3,994,002 links.
 
 **In-process use.** As a library, Archipelago is slower than an array of integer labels when
-islands are small or rarely split (1.9 against 2.9 million calls per second in the fraud
-workload), and faster when large islands split often (2.0 against 0.5 million in the outage
-workload).
+islands are small (3.0 against 3.6 million calls per second in the fraud workload), about equal in
+the fleet workload, and faster when large islands split often (2.2 against 0.5 million in the
+outage workload).
 
 **Throughput** with 8 clients and pipelines of 16 requests, clients on the same two cores:
-616,000 to 963,000 requests per second, depending on the workload.
+696,000 to 1,012,000 requests per second, depending on the workload.
 
-**Tail latency.** When 202,499 of 807,302 links expired at once, the slowest concurrent
-query took between 4 and 93 ms (10 runs of version 0.7 and 3 of version 0.8).
+**Tail latency.** When 202,499 of 807,302 links expired at once, the slowest concurrent query took
+between 5 and 17 ms in 22 runs. A single deletion can still take longer in dense components: 45 ms
+to establish that no replacement exists among 383,000 links, and 66 ms if a full search follows.
 
 ## Applications
 
@@ -437,8 +513,12 @@ host [8]. Each report maps to a `LINK` with a lifetime, and each gateway to a co
 island with a gateway total of 0 is disconnected. Deployments reach millions of devices [9].
 This use has been simulated, not deployed, and requires access to the neighbor reports.
 
-The benchmarks simulate two further workloads:
+The benchmarks simulate three further workloads:
 
+- **Alert correlation.** Alerts are linked to the entities they concern, and alerts that share an
+  entity within a time window form an incident. A published system of this kind uses windows of
+  8 to 72 hours, depending on the type of entity [10]. `--hub-limit` or a condition on `size` keeps
+  common entities from joining unrelated incidents.
 - **Power outages.** Lines, substations and customers as nodes, sources as a counter.
 - **Fraud detection.** Accounts linked to devices, cards and addresses for 90 days after each
   use, with flagged accounts as a counter. `--hub-limit` excludes widely shared nodes.
@@ -484,6 +564,8 @@ per node or a union-find structure is simpler.
    [US patent 9,565,620](https://patents.justia.com/patent/9565620)
 9. Landis+Gyr deploys 10 million meters, devices for TEPCO on utility IoT network.
    [Renewable Energy World](https://www.renewableenergyworld.com/energy-business/energy-finance/landis-gyr-deploys-10-million-meters-devices-for-tepco-on-utility-iot-network/)
+10. S. Freitas, A. Gharib. GraphWeaver: Billion-scale cybersecurity incident correlation. 2024.
+    [arXiv:2406.01842](https://arxiv.org/abs/2406.01842)
 
 The use of terms and log matching in replication follows D. Ongaro, J. Ousterhout. In search
 of an understandable consensus algorithm. *USENIX ATC* 2014. Archipelago does not implement

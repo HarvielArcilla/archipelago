@@ -41,10 +41,46 @@ pub(crate) struct Engine {
     degree: Vec<u32>,
     /// Kept only when there is a hub limit.
     hubs: Vec<bool>,
+    /// Vertices that may have neither links nor counts now.
+    lone: Vec<u32>,
     /// Vertices forgotten since the last [`take_forgotten`](Self::take_forgotten).
     forgotten: Vec<u32>,
+    /// How to take back what has been done since the first [`begin`](Self::begin).
+    journal: Option<Journal>,
     /// Sum of all magnitudes per counter, so that no island total overflows.
     magnitude: [u64; COUNTERS],
+}
+
+#[derive(Default)]
+struct Journal {
+    steps: Vec<Undo>,
+    /// Numbers of dropped links. Until the end, nothing else may use them.
+    held: Vec<u32>,
+}
+
+/// One step, with what it takes to reverse it. Lean: undo_restores.
+enum Undo {
+    Vertex(u32),
+    Counts(u32, Counts, [u64; COUNTERS]),
+    Deadline(u32, u64),
+    Hub(u32, bool),
+    /// The link got into the index.
+    Indexed(u32),
+    Unindexed(u32),
+    Idle(u32),
+    DropIdle(u32),
+    /// The links began to connect, and the names of the islands of their ends
+    /// before. No other island can have changed. Lean: untouched_islands_stay.
+    Connect(u32, [(u32, IslandId); 2]),
+    Disconnect(Vec<u32>, Vec<(u32, IslandId)>),
+}
+
+/// A point to go back to. See [`Engine::begin`].
+pub(crate) struct Mark {
+    steps: usize,
+    held: usize,
+    next_name: u64,
+    outermost: bool,
 }
 
 fn sorted(u: u32, v: u32) -> [u32; 2] {
@@ -75,7 +111,9 @@ impl Engine {
             hub_limit,
             degree: Vec::new(),
             hubs: Vec::new(),
+            lone: Vec::new(),
             forgotten: Vec::new(),
+            journal: None,
             magnitude: Default::default(),
         }
     }
@@ -111,7 +149,127 @@ impl Engine {
     /// Takes a link out of the index, and returns its number.
     fn unindex(&mut self, ends: [u32; 2]) -> Option<u32> {
         let edges = self.graph.edges();
-        self.index.remove(ends, |l| edges[l as usize].ends)
+        let link = self.index.remove(ends, |l| edges[l as usize].ends)?;
+        self.note(|_| Undo::Unindexed(link));
+        Some(link)
+    }
+
+    /// Notes how to reverse the step that comes next, if that may be needed.
+    fn note(&mut self, undo: impl FnOnce(&Self) -> Undo) {
+        if let Some(mut journal) = self.journal.take() {
+            journal.steps.push(undo(self));
+            self.journal = Some(journal);
+        }
+    }
+
+    /// From here on, everything but the passing of time can be taken back, until
+    /// the outermost mark is given up. Marks end in reverse order.
+    pub fn begin(&mut self) -> Mark {
+        let outermost = self.journal.is_none();
+        let journal = self.journal.get_or_insert_default();
+        Mark {
+            steps: journal.steps.len(),
+            held: journal.held.len(),
+            next_name: self.graph.next_name(),
+            outermost,
+        }
+    }
+
+    /// Keeps what has been done.
+    pub fn keep(&mut self, mark: Mark) {
+        if mark.outermost {
+            let journal = self.journal.take().expect("a mark needs a journal");
+            self.free.extend(journal.held);
+        }
+    }
+
+    /// Takes back everything since `mark`. All answers are then as they were,
+    /// identifiers included, though the trees may look different.
+    /// Lean: undo_restores.
+    pub fn undo(&mut self, mark: Mark) {
+        let mut journal = self.journal.take().expect("a mark needs a journal");
+        for step in journal.steps.drain(mark.steps..).rev() {
+            match step {
+                Undo::Vertex(v) => {
+                    self.graph.remove_vertex(v);
+                    self.forgotten.push(v);
+                }
+                Undo::Counts(v, counts, magnitude) => {
+                    self.graph.set_counts(v, counts);
+                    self.magnitude = magnitude;
+                }
+                Undo::Deadline(l, deadline) => self.edge(l).deadline.store(deadline, Relaxed),
+                Undo::Hub(v, hub) => self.hubs[v as usize] = hub,
+                Undo::Indexed(l) => {
+                    let edges = self.graph.edges();
+                    let ends = edges[l as usize].ends;
+                    self.index.remove(ends, |l| edges[l as usize].ends);
+                    ends.iter().for_each(|&x| self.degree[x as usize] -= 1);
+                    self.free.push(l);
+                }
+                Undo::Unindexed(l) => {
+                    let ends = self.edge(l).ends;
+                    self.index.insert(ends, l);
+                    ends.iter().for_each(|&x| self.degree[x as usize] += 1);
+                }
+                Undo::Idle(l) => self.graph.drop_idle(l),
+                Undo::DropIdle(l) => self.graph.idle(l),
+                Undo::Connect(l, names) => {
+                    self.graph.remove(l);
+                    names.iter().for_each(|&(v, name)| self.graph.rename(v, name));
+                }
+                Undo::Disconnect(links, names) => {
+                    links.iter().for_each(|&l| _ = self.graph.insert(l));
+                    names.iter().for_each(|&(v, name)| self.graph.rename(v, name));
+                }
+            }
+        }
+        journal.held.truncate(mark.held);
+        self.graph.set_next_name(mark.next_name);
+        if !mark.outermost {
+            self.journal = Some(journal);
+        }
+    }
+
+    fn name_at(&self, v: u32) -> (u32, IslandId) {
+        (v, self.graph.name(self.graph.root(v)))
+    }
+
+    fn connect(&mut self, l: u32, out: &mut Vec<Change>) {
+        self.note(|e| Undo::Connect(l, e.edge(l).ends.map(|v| e.name_at(v))));
+        out.extend(self.graph.insert(l));
+    }
+
+    fn disconnect(&mut self, links: &[u32], out: &mut Vec<Change>) {
+        self.note(|e| {
+            let ends = links.iter().flat_map(|&l| e.edge(l).ends);
+            Undo::Disconnect(links.to_vec(), ends.map(|v| e.name_at(v)).collect())
+        });
+        self.graph.remove_all(links, out);
+    }
+
+    fn idle(&mut self, l: u32) {
+        self.note(|_| Undo::Idle(l));
+        self.graph.idle(l);
+    }
+
+    fn drop_idle(&mut self, l: u32) {
+        self.note(|_| Undo::DropIdle(l));
+        self.graph.drop_idle(l);
+    }
+
+    fn set_hub(&mut self, v: u32, hub: bool) {
+        self.note(|e| Undo::Hub(v, e.hubs[v as usize]));
+        self.hubs[v as usize] = hub;
+    }
+
+    /// Whether adding a link between `u` and `v` could do more than join two
+    /// islands, because a hub is or would be involved.
+    pub fn meets_hub(&self, ends: [Option<u32>; 2]) -> bool {
+        self.hub_limit.is_some_and(|limit| {
+            let known = |v: u32| self.is_hub(v) || self.degree[v as usize] >= limit;
+            ends.into_iter().flatten().any(known)
+        })
     }
 
     /// The deadline of the link between `u` and `v`, if there is one.
@@ -137,16 +295,20 @@ impl Engine {
             self.hubs.resize(n, false);
         }
         self.graph.add_vertex(v);
+        self.note(|_| Undo::Vertex(v));
     }
 
-    /// Forgets `v` if it has neither links nor counts.
-    fn tidy(&mut self, v: u32) {
-        if self.degree[v as usize] == 0
-            && self.graph.holds(v)
-            && self.graph.counts(v) == Counts::default()
-        {
-            self.graph.remove_vertex(v);
-            self.forgotten.push(v);
+    /// Ends a call: forgets every vertex that it left without links and counts.
+    pub fn settle(&mut self) {
+        debug_assert!(self.journal.is_none());
+        while let Some(v) = self.lone.pop() {
+            if self.degree[v as usize] == 0
+                && self.graph.holds(v)
+                && self.graph.counts(v) == Counts::default()
+            {
+                self.graph.remove_vertex(v);
+                self.forgotten.push(v);
+            }
         }
     }
 
@@ -247,10 +409,12 @@ impl Engine {
     /// Adds the link, or extends it.
     pub fn link(&mut self, u: u32, v: u32, deadline: u64, out: &mut Vec<Change>) {
         debug_assert!(deadline > self.clock);
-        if self.renew(u, v, deadline).is_some() {
+        let ends = sorted(u, v);
+        if let Some(l) = self.find(ends) {
+            let old = self.edge(l).deadline.fetch_max(deadline, Relaxed);
+            self.note(|_| Undo::Deadline(l, old));
             return;
         }
-        let ends = sorted(u, v);
         let l = self.free.pop().unwrap_or(self.graph.edges().len() as u32);
         self.graph.record(l, ends, deadline);
         self.index.insert(ends, l);
@@ -258,16 +422,17 @@ impl Engine {
             self.arm(Timer { link: l, generation: self.edge(l).generation }, deadline);
         }
         ends.iter().for_each(|&x| self.degree[x as usize] += 1);
+        self.note(|_| Undo::Indexed(l));
         let Some(limit) = self.hub_limit else {
-            out.extend(self.graph.insert(l));
+            self.connect(l, out);
             return;
         };
         let crossing = |e: &Self, x: u32| !e.hubs[x as usize] && e.degree[x as usize] > limit;
         if !ends.iter().any(|&x| self.hubs[x as usize] || crossing(self, x)) {
-            out.extend(self.graph.insert(l));
+            self.connect(l, out);
             return;
         }
-        self.graph.idle(l);
+        self.idle(l);
         for x in ends {
             if crossing(self, x) {
                 self.retire(x, out);
@@ -286,19 +451,19 @@ impl Engine {
     /// Drops links that are no longer in the index. The order does not matter.
     fn drop_links(&mut self, dead: &[u32], out: &mut Vec<Change>) {
         if self.hub_limit.is_none() {
-            self.graph.remove_all(dead, out);
+            self.disconnect(dead, out);
         } else {
             let idle = |l: &u32| self.edge(*l).kind == Kind::Idle;
             let (idle, active): (Vec<u32>, Vec<u32>) = dead.iter().partition(|l| idle(l));
-            idle.into_iter().for_each(|l| self.graph.drop_idle(l));
-            self.graph.remove_all(&active, out);
+            idle.into_iter().for_each(|l| self.drop_idle(l));
+            self.disconnect(&active, out);
         }
         for &l in dead {
             for x in self.edge(l).ends {
                 self.degree[x as usize] -= 1;
             }
-            self.free.push(l);
         }
+        self.journal.as_mut().map_or(&mut self.free, |j| &mut j.held).extend(dead);
         if let Some(limit) = self.hub_limit {
             // Coming back at half the limit means a vertex on the edge cannot
             // make every update pay for all its links.
@@ -309,15 +474,16 @@ impl Engine {
             back.sort_unstable();
             back.dedup();
             for x in back {
-                self.hubs[x as usize] = false;
+                self.set_hub(x, false);
                 for m in self.active_around(x) {
-                    self.graph.drop_idle(m);
-                    out.extend(self.graph.insert(m));
+                    self.drop_idle(m);
+                    self.connect(m, out);
                 }
             }
         }
         for &l in dead {
-            self.edge(l).ends.into_iter().for_each(|x| self.tidy(x));
+            let lone = |x: &u32| self.degree[*x as usize] == 0;
+            self.lone.extend(self.edge(l).ends.into_iter().filter(lone));
         }
     }
 
@@ -325,9 +491,9 @@ impl Engine {
     fn retire(&mut self, x: u32, out: &mut Vec<Change>) {
         let mut active = self.active_around(x);
         active.retain(|&m| self.edge(m).kind != Kind::Idle);
-        self.graph.remove_all(&active, out);
-        active.into_iter().for_each(|m| self.graph.idle(m));
-        self.hubs[x as usize] = true;
+        self.disconnect(&active, out);
+        active.into_iter().for_each(|m| self.idle(m));
+        self.set_hub(x, true);
     }
 
     /// The links at `x` that have no hub at either end, in a fixed order.
@@ -440,13 +606,14 @@ impl Engine {
 
     pub fn add(&mut self, v: u32, counter: usize, delta: i64) {
         let sum = self.magnitude_after(v, counter, delta).expect("checked by the caller");
+        self.note(|e| Undo::Counts(v, e.graph.counts(v), e.magnitude));
         self.magnitude[counter] = sum;
         if delta != 0 {
             let mut counts = self.graph.counts(v);
             counts[counter] += delta;
             self.graph.set_counts(v, counts);
         }
-        self.tidy(v);
+        self.lone.push(v);
     }
 
     /// Every link and its deadline, in no particular order.
@@ -529,6 +696,7 @@ mod tests {
             e.add_vertex(1);
             e.link(0, 1, 50, &mut out);
             assert!(e.unlink(0, 1, &mut out));
+            e.settle();
         }
         e.add_vertex(0);
         e.add_vertex(1);
@@ -538,5 +706,39 @@ mod tests {
         assert_eq!((e.link_count(), e.timers.waiting()), (1, 1));
         e.advance(5000, &mut out);
         assert_eq!((e.link_count(), e.timers.waiting()), (0, 0));
+    }
+
+    /// Dropped links leave their numbers to others, but only once it is certain
+    /// that they stay dropped.
+    #[test]
+    fn numbers_are_used_again_after_a_transaction() {
+        let mut e = Engine::new(None, 512);
+        let mut out = Vec::new();
+        (0..3).for_each(|v| e.add_vertex(v));
+        e.link(0, 1, 50, &mut out);
+        for round in 0..100 {
+            let all = e.begin();
+            assert!(e.unlink(0, 1, &mut out));
+            // A part that is taken back must not give anything away.
+            let part = e.begin();
+            e.link(1, 2, 50, &mut out);
+            assert!(e.unlink(1, 2, &mut out));
+            e.undo(part);
+            e.link(0, 1, 50, &mut out);
+            if round % 2 == 0 {
+                e.keep(all)
+            } else {
+                e.undo(all)
+            }
+            // No two links that are there at once may share a number.
+            let more = [[0, 2], [1, 2], [2, 3], [0, 3]];
+            e.add_vertex(3);
+            more.iter().for_each(|&[u, v]| e.link(u, v, 50, &mut out));
+            e.check();
+            more.iter().for_each(|&[u, v]| assert!(e.unlink(u, v, &mut out)));
+            e.graph.remove_vertex(3);
+            assert!(e.graph.edges().len() <= 7, "{}", e.graph.edges().len());
+            e.check();
+        }
     }
 }

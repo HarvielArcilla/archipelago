@@ -5,11 +5,11 @@
 
 | System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
 |---|---|---|---|---|---|---|---|---|
-| Archipelago, in process | 1037942 | 0.4 | 0.9 | 0.5 | 1.0 | 18.7 | 613.0 | 100.0% |
-| Archipelago, by handle | 1864525 | 0.3 | 0.7 | 0.4 | 0.5 | 11.5 | 344.2 | 100.0% |
-| ... without the short look | 1245456 | 0.3 | 0.7 | 0.4 | 0.9 | 20.2 | 434.5 | 100.0% |
-| Labels, by name | 1115154 | 0.4 | 0.9 | 0.4 | 1.0 | 16.0 | 40.9 | 100.0% |
-| Labels, by number | 2937311 | 0.3 | 0.8 | 0.3 | 0.3 | 9.6 | 33.4 | 100.0% |
+| Archipelago, in process | 1747099 | 0.2 | 0.6 | 0.3 | 0.6 | 8.7 | 428.0 | 100.0% |
+| Archipelago, by handle | 3041009 | 0.2 | 0.6 | 0.2 | 0.3 | 7.0 | 251.1 | 100.0% |
+| ... without the short look | 1747880 | 0.2 | 0.6 | 0.3 | 0.6 | 24.3 | 271.9 | 100.0% |
+| Labels, by name | 1505561 | 0.3 | 0.7 | 0.3 | 0.7 | 12.6 | 68.8 | 100.0% |
+| Labels, by number | 3583799 | 0.2 | 0.7 | 0.2 | 0.2 | 9.6 | 57.4 | 100.0% |
 
 Island size over 40000 checks: median 9, mean 210, largest 725.
 
@@ -19,11 +19,11 @@ Island size over 40000 checks: median 9, mean 210, largest 725.
 
 | System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
 |---|---|---|---|---|---|---|---|---|
-| Archipelago, in process | 1556915 | 0.6 | 1.1 | 0.6 | 0.6 | 12.2 | 4148.4 | 100.0% |
-| Archipelago, by handle | 2898207 | 0.3 | 0.7 | 0.3 | 0.3 | 5.5 | 1245.1 | 100.0% |
-| ... without the short look | 1370504 | 0.6 | 1.1 | 0.6 | 0.7 | 15.8 | 9663.8 | 100.0% |
-| Labels, by name | 1385773 | 0.5 | 1.0 | 0.5 | 0.7 | 31.7 | 706.0 | 100.0% |
-| Labels, by number | 3888898 | 0.2 | 0.4 | 0.2 | 0.2 | 20.3 | 657.0 | 100.0% |
+| Archipelago, in process | 1991863 | 0.4 | 0.9 | 0.4 | 0.4 | 6.3 | 905.2 | 100.0% |
+| Archipelago, by handle | 4244690 | 0.2 | 0.6 | 0.2 | 0.2 | 3.8 | 853.8 | 100.0% |
+| ... without the short look | 1676609 | 0.4 | 0.9 | 0.5 | 0.5 | 11.3 | 9581.3 | 100.0% |
+| Labels, by name | 1718860 | 0.4 | 0.9 | 0.4 | 0.5 | 27.4 | 557.6 | 100.0% |
+| Labels, by number | 4353027 | 0.1 | 0.5 | 0.1 | 0.2 | 19.2 | 598.0 | 100.0% |
 
 Island size over 58557 checks: median 49598, mean 48978, largest 49598.
 
@@ -33,13 +33,27 @@ Island size over 58557 checks: median 49598, mean 48978, largest 49598.
 
 | System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
 |---|---|---|---|---|---|---|---|---|
-| Archipelago, in process | 1104476 | 0.7 | 1.2 | 0.7 | 3.5 | 33.1 | 98.5 | 100.0% |
-| Archipelago, by handle | 1979691 | 0.3 | 0.7 | 0.3 | 3.3 | 35.0 | 88.7 | 100.0% |
-| ... without the short look | 463342 | 0.8 | 1.3 | 0.9 | 26.6 | 2592.6 | 5881.6 | 100.0% |
-| Labels, by name | 380832 | 0.8 | 1.3 | 0.8 | 37.0 | 884.9 | 1184.7 | 100.0% |
-| Labels, by number | 541443 | 0.1 | 0.4 | 0.2 | 34.2 | 831.5 | 1244.8 | 100.0% |
+| Archipelago, in process | 1457848 | 0.4 | 0.9 | 0.5 | 3.2 | 44.8 | 119.0 | 100.0% |
+| Archipelago, by handle | 2230977 | 0.2 | 0.6 | 0.3 | 3.2 | 42.0 | 128.2 | 100.0% |
+| ... without the short look | 575590 | 0.5 | 1.0 | 0.6 | 24.0 | 2509.4 | 5829.5 | 100.0% |
+| Labels, by name | 400011 | 0.5 | 1.0 | 0.5 | 40.5 | 940.2 | 1159.2 | 100.0% |
+| Labels, by number | 516088 | 0.1 | 0.4 | 0.1 | 37.2 | 872.6 | 1349.6 | 100.0% |
 
 Island size over 200000 checks: median 9991, mean 9962, largest 10000.
+
+### Alert storm
+
+947949 things, 238962 links at the start, 151229 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago, in process | 550070 | 0.1 | 0.2 | 0.1 | 2.4 | 114.0 | 756.3 | 100.0% |
+| Archipelago, by handle | 518146 | 0.1 | 0.1 | 0.1 | 2.6 | 116.2 | 1125.4 | 100.0% |
+| ... without the short look | 536084 | 0.1 | 0.2 | 0.1 | 2.5 | 119.7 | 814.8 | 100.0% |
+| Labels, by name | 144211 | 0.1 | 0.3 | 0.1 | 9.7 | 1767.9 | 4623.9 | 100.0% |
+| Labels, by number | 151316 | 0.0 | 0.3 | 0.1 | 9.2 | 1774.0 | 4654.9 | 100.0% |
+
+Island size over 44626 checks: median 16281, mean 24000, largest 68843.
 
 ### A main link fails and returns
 
@@ -47,12 +61,12 @@ Two halves joined by one link. Mean time to remove it and add it back, in us.
 
 | Things | Archipelago | Labels |
 |---|---|---|
-| 1024 | 3.0 | 100.1 |
-| 4096 | 3.8 | 497.0 |
-| 16384 | 4.0 | 1657.7 |
-| 65536 | 4.7 | 15909.8 |
-| 262144 | 4.2 | 120878.0 |
-| 1048576 | 6.4 | 659828.9 |
+| 1024 | 3.1 | 106.6 |
+| 4096 | 3.0 | 443.0 |
+| 16384 | 3.8 | 1933.2 |
+| 65536 | 3.9 | 11915.1 |
+| 262144 | 4.2 | 85295.3 |
+| 1048576 | 4.9 | 402604.5 |
 
 ### One public Wi-Fi address
 
@@ -69,9 +83,9 @@ The fraud world, plus one address used by 5,000 random accounts.
 
 | World | calls/s |
 |---|---|
-| Fraud rings | 788535 |
-| Device fleet | 963259 |
-| Storm outage | 616239 |
+| Fraud rings | 967046 |
+| Device fleet | 1012022 |
+| Storm outage | 695938 |
 
 ### Followers
 
@@ -81,32 +95,32 @@ Calls per second, 8 clients, 16 calls at a time, saving every second:
 
 | World | calls/s |
 |---|---|
-| Fraud rings, 0 followers | 887838 |
-| Fraud rings, 1 followers | 743224 |
-| ... until they had everything | 10 ms |
-| Fraud rings, 2 followers | 617798 |
-| ... until they had everything | 9 ms |
-| Device fleet, 0 followers | 1015688 |
-| Device fleet, 1 followers | 1119657 |
-| ... until they had everything | 1 ms |
-| Device fleet, 2 followers | 1150283 |
-| ... until they had everything | 1 ms |
-| Storm outage, 0 followers | 562793 |
-| Storm outage, 1 followers | 648808 |
-| ... until they had everything | 6 ms |
-| Storm outage, 2 followers | 493222 |
+| Fraud rings, 0 followers | 877057 |
+| Fraud rings, 1 followers | 782309 |
+| ... until they had everything | 3 ms |
+| Fraud rings, 2 followers | 784338 |
 | ... until they had everything | 4 ms |
+| Device fleet, 0 followers | 1189727 |
+| Device fleet, 1 followers | 1116318 |
+| ... until they had everything | 1 ms |
+| Device fleet, 2 followers | 1156409 |
+| ... until they had everything | 1 ms |
+| Storm outage, 0 followers | 774530 |
+| Storm outage, 1 followers | 664986 |
+| ... until they had everything | 7 ms |
+| Storm outage, 2 followers | 603635 |
+| ... until they had everything | 6 ms |
 
 One client that adds new links, one at a time, saving every change, in us:
 
 | Setup | p50 | p99 | visible on a follower, p50 | p99 |
 |---|---|---|---|---|
-| no follower | 153 | 768 |  |  |
-| 1 follower | 194 | 1024 | 234 | 1091 |
-| 1 follower, --confirm 1 | 245 | 1230 | 284 | 1333 |
+| no follower | 140 | 296 |  |  |
+| 1 follower | 196 | 439 | 236 | 513 |
+| 1 follower, --confirm 1 | 232 | 519 | 274 | 565 |
 
-A new follower of 1048576 things is ready after 1.1 s from a
-snapshot, or 1.9 s if the leader has not compacted its log.
+A new follower of 1048576 things is ready after 0.9 s from a
+snapshot, or 1.6 s if the leader has not compacted its log.
 
 ### Memory
 
@@ -114,11 +128,11 @@ snapshot, or 1.9 s if the leader has not compacted its log.
 
 | System | MB | bytes per link | load, s |
 |---|---|---|---|
-| Archipelago | 109 | 109 | 3.5 |
-| Redis, the data alone | 29 | 30 | 7.2 |
-| Redis, the whole process | 77 | 77 | 7.2 |
-| FalkorDB, the whole process | 208 | 208 | 23.0 |
-| PostgreSQL with labels, on disk | 211 | 211 | 7.1 |
+| Archipelago | 110 | 110 | 2.6 |
+| Redis, the data alone | 29 | 30 | 6.4 |
+| Redis, the whole process | 77 | 78 | 6.4 |
+| FalkorDB, the whole process | 206 | 207 | 21.6 |
+| PostgreSQL with labels, on disk | 211 | 211 | 5.9 |
 
 ### Memory
 
@@ -126,7 +140,7 @@ snapshot, or 1.9 s if the leader has not compacted its log.
 
 | System | MB | bytes per link | load, s |
 |---|---|---|---|
-| Archipelago | 412 | 103 | 14.7 |
+| Archipelago | 410 | 103 | 9.9 |
 
 ### Fraud rings
 
@@ -134,11 +148,11 @@ snapshot, or 1.9 s if the leader has not compacted its log.
 
 | System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
 |---|---|---|---|---|---|---|---|---|
-| Archipelago server | 27497 | 34.8 | 76.4 | 36.3 | 36.2 | 271.2 | 2645.8 | 100.0% |
-| Redis | 4257 | 99.5 | 3542.1 | 776.9 | 59.9 | 452.5 | 3773.3 | 51.9% |
-| FalkorDB (graph) | 304 | 1541.3 | 57366.8 | 13406.6 | 23.9 | 1648.8 | 22749.4 | 3.7% |
-| PostgreSQL with labels | 12086 | 59.3 | 155.5 | 67.0 | 87.6 | 1784.4 | 4426.6 | 100.0% |
-| PostgreSQL | 3754 | 147.6 | 3585.9 | 785.0 | 98.8 | 662.7 | 3475.4 | 45.8% |
+| Archipelago server | 22951 | 41.2 | 85.8 | 43.6 | 43.4 | 129.1 | 1535.9 | 100.0% |
+| Redis | 4606 | 92.6 | 2480.3 | 712.9 | 57.0 | 164.0 | 1384.9 | 56.2% |
+| FalkorDB (graph) | 345 | 1157.9 | 48216.8 | 11823.8 | 18.0 | 916.3 | 23736.0 | 4.2% |
+| PostgreSQL with labels | 10966 | 69.0 | 120.3 | 73.5 | 96.8 | 1387.5 | 3697.1 | 100.0% |
+| PostgreSQL | 3478 | 151.6 | 2790.1 | 860.5 | 102.5 | 262.1 | 1533.0 | 42.4% |
 
 Island size over 40000 checks: median 9, mean 210, largest 725.
 
@@ -148,13 +162,13 @@ Island size over 40000 checks: median 9, mean 210, largest 725.
 
 | System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
 |---|---|---|---|---|---|---|---|---|
-| Archipelago server | 27705 | 35.8 | 75.5 | 37.2 | 35.9 | 210.7 | 3511.3 | 42.8% |
-| Redis | 107 | 205943.7 | 308215.2 | 209374.0 | 58.9 | 499.3 | 934.1 | 0.2% |
-| FalkorDB (graph) | 891 | 23295.4 | 42033.3 | 24441.3 | 0.7 | 17.0 | 34.0 | 1.4% |
-| PostgreSQL with labels | 12848 | 57.8 | 140.3 | 63.7 | 78.4 | 432.8 | 5173.9 | 19.9% |
-| PostgreSQL | 71 | 344662.3 | 423972.5 | 342721.6 | 96.0 | 581.8 | 640.2 | 0.1% |
+| Archipelago server | 23554 | 41.1 | 84.9 | 43.2 | 42.3 | 114.1 | 1646.0 | 36.4% |
+| Redis | 101 | 227856.5 | 266308.9 | 226149.7 | 63.4 | 213.8 | 1251.8 | 0.2% |
+| FalkorDB (graph) | 1044 | 20176.3 | 36863.9 | 20664.8 | 0.4 | 2.4 | 43.3 | 1.6% |
+| PostgreSQL with labels | 10943 | 67.5 | 116.4 | 71.4 | 92.2 | 219.5 | 2234.8 | 16.9% |
+| PostgreSQL | 86 | 252614.5 | 304073.9 | 259240.0 | 98.6 | 322.9 | 1727.4 | 0.1% |
 
-Island size over 24780 checks: median 49598, mean 49134, largest 49598.
+Island size over 21030 checks: median 49598, mean 49148, largest 49598.
 
 ### Storm outage
 
@@ -162,13 +176,36 @@ Island size over 24780 checks: median 49598, mean 49134, largest 49598.
 
 | System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
 |---|---|---|---|---|---|---|---|---|
-| Archipelago server | 26958 | 34.9 | 73.8 | 36.6 | 44.8 | 224.5 | 4013.4 | 100.0% |
-| Redis | 31 | 30875.7 | 65995.3 | 33589.4 | 180.9 | 344.9 | 389.8 | 0.3% |
-| FalkorDB (graph) | 36 | 28051.5 | 52524.2 | 28914.8 | 2534.3 | 16815.5 | 21218.7 | 0.3% |
-| PostgreSQL with labels | 6381 | 73.8 | 209.6 | 80.3 | 1682.2 | 44033.4 | 54530.6 | 60.8% |
-| PostgreSQL | 29 | 36085.9 | 42822.1 | 35849.1 | 392.5 | 482.5 | 578.4 | 0.3% |
+| Archipelago server | 23644 | 40.3 | 82.2 | 41.9 | 46.8 | 121.9 | 1394.0 | 100.0% |
+| Redis | 33 | 31405.9 | 33202.9 | 31520.0 | 117.4 | 156.4 | 166.1 | 0.3% |
+| FalkorDB (graph) | 41 | 25270.6 | 44430.9 | 25501.9 | 1804.6 | 13978.1 | 16890.6 | 0.4% |
+| PostgreSQL with labels | 5900 | 91.3 | 157.9 | 95.3 | 1650.1 | 42282.9 | 54036.6 | 56.2% |
+| PostgreSQL | 24 | 43111.5 | 45735.2 | 43293.1 | 287.3 | 375.9 | 399.6 | 0.2% |
 
 Island size over 200000 checks: median 9991, mean 9962, largest 10000.
+
+### Alert storm
+
+947949 things, 238962 links at the start, 151229 calls.
+
+| System | calls/s | check p50 us | check p99 us | check mean us | write mean us | write p99.9 us | write max us | finished |
+|---|---|---|---|---|---|---|---|---|
+| Archipelago server | 22867 | 39.9 | 82.6 | 41.2 | 44.6 | 184.4 | 868.5 | 100.0% |
+| Redis | 141 | 38817.2 | 48326.8 | 23222.6 | 70.4 | 198.1 | 1460.5 | 1.9% |
+| FalkorDB (graph) | 110 | 37468.0 | 74688.3 | 28873.4 | 767.3 | 23750.6 | 45359.3 | 1.5% |
+| PostgreSQL with labels | 3952 | 75.6 | 135.3 | 82.8 | 329.0 | 18345.5 | 127187.7 | 52.3% |
+| PostgreSQL | 117 | 187.0 | 67633.6 | 28391.2 | 114.9 | 342.0 | 359.5 | 1.5% |
+
+Island size over 44626 checks: median 16281, mean 24000, largest 68843.
+
+### Keeping islands small
+
+8 clients add 5,000 links each among 20,000 things. No island may get larger than 200.
+
+| Method | round trips per link | links per second | islands that are too large | largest |
+|---|---|---|---|---|
+| ask, then link | 2.4 | 67951 | 6 | 237 |
+| link with a condition | 1.0 | 122403 | 0 | 200 |
 
 ### A site goes dark
 
@@ -176,11 +213,11 @@ Island size over 200000 checks: median 9991, mean 9962, largest 10000.
 
 | System | first right answer after, ms | each answer after that, ms |
 |---|---|---|
-| Archipelago server | 20.4 | 0.046 |
-| Redis | 121.0 | 108.389 |
-| FalkorDB (graph) | 84373.5 | 28.219 |
-| PostgreSQL with labels | 14989.8 | 0.068 |
-| PostgreSQL | 207.2 | 170.749 |
+| Archipelago server | 13.9 | 0.041 |
+| Redis | 132.1 | 127.676 |
+| FalkorDB (graph) | 85612.4 | 25.910 |
+| PostgreSQL with labels | 16046.0 | 0.084 |
+| PostgreSQL | 204.4 | 198.892 |
 
 ### Shards
 
@@ -189,13 +226,13 @@ each server used for the same calls, in seconds.
 
 | Setup | calls | one server | coordinator | busiest shard | merges and splits seen by the coordinator |
 |---|---|---|---|---|---|
-| 1 server | 1905819 | 1.93 | | | |
-| 2 shards, devices at random | 1905819 | | 0.68 | 1.42 | 51619 |
-| 4 shards, devices at random | 1905819 | | 1.01 | 1.11 | 51619 |
-| 8 shards, devices at random | 1905819 | | 1.38 | 0.83 | 51619 |
-| 2 shards, devices by place | 1905819 | | 0.52 | 1.24 | 51619 |
-| 4 shards, devices by place | 1905819 | | 0.54 | 0.79 | 51619 |
-| 8 shards, devices by place | 1905819 | | 0.58 | 0.57 | 51619 |
+| 1 server | 1905819 | 1.91 | | | |
+| 2 shards, devices at random | 1905819 | | 0.79 | 1.46 | 51619 |
+| 4 shards, devices at random | 1905819 | | 1.12 | 1.14 | 51619 |
+| 8 shards, devices at random | 1905819 | | 1.44 | 0.87 | 51619 |
+| 2 shards, devices by place | 1905819 | | 0.57 | 1.13 | 51619 |
+| 4 shards, devices by place | 1905819 | | 0.58 | 0.78 | 51619 |
+| 8 shards, devices by place | 1905819 | | 0.63 | 0.60 | 51619 |
 
 ### The wrong job: a social network
 
@@ -203,10 +240,10 @@ each server used for the same calls, in seconds.
 
 | System | load, s | space, MB | are these two friends? | list 20 friends | friends of friends | steps between two people | new friendship, on disk |
 |---|---|---|---|---|---|---|---|
-| Archipelago | 1.2 | 45 (memory) | 36 | 54 | 245 | 203 | 193 |
-| Redis | 3.0 | 16 (memory) | 34 | 47 | 317 | - | 182 |
-| FalkorDB | 8.2 | 166 (memory) | 209 | 157 | 690 | 984 | - |
-| PostgreSQL | 0.6 | 59 (disk) | 61 | 65 | 351 | - | 232 |
+| Archipelago | 0.8 | 43 (memory) | 41 | 49 | 167 | 145 | 147 |
+| Redis | 2.1 | 16 (memory) | 44 | 50 | 291 | - | 165 |
+| FalkorDB | 8.0 | 233 (memory) | 210 | 179 | 621 | 743 | - |
+| PostgreSQL | 0.7 | 59 (disk) | 67 | 73 | 254 | - | 142 |
 
 ### A main link fails and returns, over the network
 
@@ -214,5 +251,5 @@ each server used for the same calls, in seconds.
 
 | System | ms | times measured |
 |---|---|---|
-| Archipelago server | 0.079 | 62898 |
-| PostgreSQL with labels | 3433.262 | 2 |
+| Archipelago server | 0.087 | 57580 |
+| PostgreSQL with labels | 3084.128 | 2 |

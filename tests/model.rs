@@ -1,6 +1,6 @@
 //! Compares the database with a model that recomputes everything by search,
 //! including after simulated crashes.
-use archipelago::{Archipelago, Change, IslandId, Options};
+use archipelago::{Archipelago, Change, Condition, Error, IslandId, Options, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,7 +49,7 @@ fn make(db: &mut Archipelago, call: Call) -> Vec<Change> {
 }
 
 /// The obvious implementation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Model {
     clock: u64,
     hub_limit: Option<u32>,
@@ -383,7 +383,7 @@ fn matches_model() {
                     }
                 }
                 seen = now;
-                db.check();
+                db.check_all();
                 hubs += !model.hubs.is_empty() as usize;
                 for c in changes {
                     match c {
@@ -465,7 +465,7 @@ fn recovers_a_prefix_after_a_crash() {
             }
 
             let mut db = Archipelago::open(&dir, options(s.hub_limit, s.glance)).unwrap();
-            db.check();
+            db.check_all();
             let what = format!("seed {seed} round {round}");
             // Lost calls that cancel out leave several candidates; going on
             // tells them apart.
@@ -548,13 +548,16 @@ fn refuses_what_it_should() {
 fn one_limit_covers_a_whole_island() {
     let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
     let ms = Duration::from_millis;
-    assert!(db.spend("a", "spend", 3, 4).unwrap());
-    assert!(db.spend("b", "spend", 1, 4).unwrap());
+    assert!(db.add_if("a", "spend", 3, &[Condition::at_most("spend", 4)]).unwrap());
+    assert!(db.add_if("b", "spend", 1, &[Condition::at_most("spend", 4)]).unwrap());
     db.link_for("a", "card", ms(10)).unwrap();
     db.link_for("b", "card", ms(10)).unwrap();
-    assert!(!db.spend("b", "spend", 1, 4).unwrap(), "together they have used 4");
+    assert!(
+        !db.add_if("b", "spend", 1, &[Condition::at_most("spend", 4)]).unwrap(),
+        "together they have used 4"
+    );
     db.advance(ms(10));
-    assert!(db.spend("b", "spend", 1, 4).unwrap(), "apart again");
+    assert!(db.add_if("b", "spend", 1, &[Condition::at_most("spend", 4)]).unwrap(), "apart again");
 }
 
 #[test]
@@ -570,7 +573,7 @@ fn what_has_no_links_and_no_counts_is_forgotten() {
     db.add("a", "flagged", -1).unwrap();
     db.add("never", "spend", 0).unwrap();
     assert!(db.is_empty() && db.island("a").is_none());
-    db.check();
+    db.check_all();
 }
 
 #[test]
@@ -630,7 +633,7 @@ fn large_islands_match_a_search() {
             if step % (links / 4) != 0 {
                 continue;
             }
-            db.check();
+            db.check_all();
             let mut near = vec![Vec::new(); n];
             present.iter().for_each(|&(a, b)| {
                 near[a].push(b);
@@ -734,8 +737,8 @@ fn many_links_can_expire_at_once() {
             let changes = make(&mut db, call);
             assert_eq!(changes, make(&mut twin, call), "{what}: they went separate ways");
             model.make(call);
-            db.check();
-            twin.check();
+            db.check_all();
+            twin.check_all();
             let n = side * side + 3;
             for v in 0..n {
                 let row = |db: &Archipelago| db.island(&name(v)).map(|i| (i.id, i.size));
@@ -779,7 +782,7 @@ fn a_large_database_reopens_as_it_was() {
     db.compact().unwrap();
     drop(db);
     let mut db = Archipelago::open(&dir, options(Some(12), 64)).unwrap();
-    db.check();
+    db.check_all();
     // Replaying the log must give the same as the snapshot plus these calls.
     let calls: Vec<(usize, usize)> = (0..3000).map(|_| (rng.below(n), 1 + rng.below(3))).collect();
     let mut before = Vec::new();
@@ -788,11 +791,11 @@ fn a_large_database_reopens_as_it_was() {
         before.extend(db.link(&name(a + d), &name(a)).unwrap());
     }
     db.sync().unwrap();
-    db.check();
+    db.check_all();
     let was: Vec<_> = (0..n).map(|v| db.island(&name(v)).map(|i| (i.id, i.size))).collect();
     drop(db);
     let db = Archipelago::open(&dir, options(Some(12), 64)).unwrap();
-    db.check();
+    db.check_all();
     assert!(!before.is_empty());
     assert_eq!(
         was,
@@ -848,4 +851,240 @@ fn a_handle_finds_only_its_own_thing() {
     assert!(!db.renew_by(a, b, ms(9)).unwrap());
     assert_eq!(db.island_of(db.handle("a").unwrap()).unwrap().size, 2);
     assert!(db.handle("b").is_none());
+}
+
+fn make_in(tx: &mut Transaction, call: Call) -> Vec<Change> {
+    let ms = Duration::from_millis;
+    match call {
+        Call::Link(a, b, None) => tx.link(&name(a), &name(b)).unwrap(),
+        Call::Link(a, b, Some(t)) => tx.link_for(&name(a), &name(b), ms(t)).unwrap(),
+        Call::Unlink(a, b) => tx.unlink(&name(a), &name(b)),
+        Call::Add(v, c, x) => {
+            tx.add(&name(v), COUNTERS[c], x).unwrap();
+            vec![]
+        }
+        Call::Advance(_) => unreachable!("time stands still"),
+    }
+}
+
+/// Every answer about every thing, identifiers included.
+type Answers = Vec<(Option<(IslandId, usize, Vec<i64>)>, bool, Vec<(String, Duration)>)>;
+
+fn answers(db: &Archipelago, n: usize) -> (Answers, [u64; 4]) {
+    let all = (0..n).map(name).map(|k| {
+        let island = db.island(&k).map(|i| (i.id, i.size, i.totals().map(|t| t.1).collect()));
+        let mut links: Vec<_> = db.links(&k).map(|(k, t)| (k.to_owned(), t)).collect();
+        links.sort();
+        (island, db.is_hub(&k), links)
+    });
+    let sizes = [db.len(), db.link_count(), db.island_count()].map(|x| x as u64);
+    (all.collect(), [sizes[0], sizes[1], sizes[2], db.change_count()])
+}
+
+/// What was tried and taken back leaves no trace, now or later, and what was tried
+/// is what then happens. One copy does all of it, the other only what counts.
+#[test]
+fn what_is_taken_back_leaves_no_trace() {
+    let (mut tried, mut hubs, mut splits, mut unmet) = (0, 0, 0, [0; 2]);
+    for seed in 0..25 {
+        for (i, s) in SHAPES.iter().enumerate() {
+            let mut rng = Rng(9000 + seed * 100 + i as u64);
+            let dir = fresh_dir("no-trace");
+            let options = options(s.hub_limit, s.glance);
+            let mut db = Archipelago::open(&dir, options.clone()).unwrap();
+            let mut twin = Archipelago::in_memory(options.clone()).unwrap();
+            let mut model = Model { hub_limit: s.hub_limit, ..Model::default() };
+            for step in 0..120 {
+                let what = format!("seed {seed} shape {i} step {step}");
+                // Some calls that belong together.
+                let mut after = model.clone();
+                let mut calls = Vec::new();
+                for _ in 0..1 + rng.below(6) {
+                    let call = random_call(&mut rng, &after, s);
+                    if !matches!(call, Call::Advance(_)) {
+                        after.apply(call);
+                        calls.push(call);
+                    }
+                }
+                let before = answers(&twin, s.n);
+                let look = |tx: &Transaction| -> Vec<_> {
+                    let island = |k: String| tx.island(&k).map(|i| (i.id, i.size));
+                    (0..s.n).map(name).map(island).collect()
+                };
+                let trial = db.dry_run(|tx| {
+                    let changes: Vec<_> = calls.iter().map(|c| make_in(tx, *c)).collect();
+                    (changes, look(tx))
+                });
+                db.check_all();
+                assert_eq!(answers(&db, s.n), before, "{what}: {calls:?}");
+                tried += 1;
+                hubs += (after.hubs != model.hubs) as usize;
+                let split = |c: &&Change| matches!(c, Change::Split { .. });
+                splits += trial.0.iter().flatten().filter(split).count();
+
+                // A condition on a link, against the plain way: do it and look.
+                let (a, b) = (rng.below(s.n), rng.below(s.n));
+                if a != b {
+                    let mut then = model.clone();
+                    then.make(Call::Link(a, b, Some(50)));
+                    let size = then.islands().iter().map(|i| i.len()).max().unwrap() as i64;
+                    let bound = 1 + rng.below(size as usize) as i64;
+                    let total = rng.below(1000) as i64 - 500;
+                    let conditions =
+                        [Condition::at_most("size", bound), Condition::at_least("flagged", total)];
+                    let good = |v: usize| {
+                        let islands = then.islands();
+                        let island = islands.iter().find(|i| i.contains(&v)).unwrap();
+                        let count = |v| then.counts.get(v).map_or(0, |c| c[0]);
+                        island.len() as i64 <= bound
+                            && island.iter().map(count).sum::<i64>() >= total
+                    };
+                    let life = Some(Duration::from_millis(50));
+                    let did = db.link_if(&name(a), &name(b), life, &conditions).unwrap();
+                    assert_eq!(did.is_some(), good(a) && good(b), "{what}: {a} {b} {conditions:?}");
+                    unmet[did.is_some() as usize] += 1;
+                    db.check_all();
+                    if let Some(changes) = did {
+                        assert_eq!(make(&mut twin, Call::Link(a, b, Some(50))), changes, "{what}");
+                        model = then;
+                    }
+                    assert_eq!(answers(&db, s.n), answers(&twin, s.n), "{what}");
+                }
+
+                // The same calls for real, or a failure at the end.
+                if rng.below(3) > 0 {
+                    let fail = rng.below(4) == 0;
+                    let mut guarded = Vec::new();
+                    for _ in 0..rng.below(4) {
+                        let a = rng.below(s.n);
+                        let b = (a + 1 + rng.below(s.n - 1)) % s.n;
+                        guarded.push((a, b, 1 + rng.below(s.n) as i64));
+                    }
+                    let mut kept = Vec::new();
+                    let life = Some(Duration::from_millis(50));
+                    let done = db.transact(|tx| {
+                        let changes: Vec<_> = calls.iter().map(|c| make_in(tx, *c)).collect();
+                        let seen = look(tx);
+                        // Refusals in between do not end it, and leave no trace either.
+                        for (a, b, limit) in &guarded {
+                            let limit = [Condition::at_most("size", *limit)];
+                            if tx.link_if(&name(*a), &name(*b), life, &limit)?.is_some() {
+                                kept.push((*a, *b));
+                            }
+                        }
+                        tx.unlink(&name(0), &name(1));
+                        if fail {
+                            Err(Error::TooFar)
+                        } else {
+                            Ok((changes, seen))
+                        }
+                    });
+                    assert_eq!(done.is_err(), fail);
+                    if let Ok(done) = done {
+                        if before == answers(&twin, s.n) {
+                            assert_eq!(done, trial, "{what}: it said something else");
+                        }
+                        twin.transact(|tx| {
+                            calls.iter().for_each(|c| drop(make_in(tx, *c)));
+                            kept.iter().for_each(|&(a, b)| {
+                                drop(tx.link_for(&name(a), &name(b), Duration::from_millis(50)))
+                            });
+                            tx.unlink(&name(0), &name(1));
+                            Ok::<_, Error>(())
+                        })
+                        .unwrap();
+                        calls.iter().for_each(|c| model.apply(*c));
+                        kept.iter().for_each(|&(a, b)| model.apply(Call::Link(a, b, Some(50))));
+                        model.apply(Call::Unlink(0, 1));
+                        model.settle();
+                    }
+                }
+                let call = Call::Advance(model.clock + rng.below(40) as u64);
+                assert_eq!(make(&mut db, call), make(&mut twin, call), "{what}");
+                model.make(call);
+                assert_eq!(answers(&db, s.n), answers(&twin, s.n), "{what}");
+                compare(&db, &model, s.n, &what);
+                db.check_all();
+                if step % 40 == 39 {
+                    db.sync().unwrap();
+                    drop(db);
+                    db = Archipelago::open(&dir, options.clone()).unwrap();
+                    assert_eq!(answers(&db, s.n), answers(&twin, s.n), "{what}: reopened");
+                }
+            }
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+    println!("{tried} tried, {hubs} with hubs, {splits} splits, {unmet:?} conditions");
+    assert!(hubs > 1000 && splits > 5000 && unmet.iter().all(|&n| n > 2000));
+}
+
+#[test]
+fn a_transaction_that_is_too_long_has_no_effect() {
+    let mut db = Archipelago::in_memory(Options::default()).unwrap();
+    let long = "x".repeat(1000);
+    let result = db
+        .transact(|tx| (0..2000).try_for_each(|i| tx.link("hub", &format!("{long}{i}")).map(drop)));
+    assert!(matches!(result, Err(Error::TooLong)));
+    assert!(db.is_empty() && db.link_count() == 0);
+    assert!(Archipelago::in_memory(Options {
+        counters: vec!["size".into()],
+        ..Options::default()
+    })
+    .is_err());
+}
+
+/// One link between two dense halves comes and goes. Every time, all links of a half
+/// have to be ruled out, or a detour found that is far away, until a full search puts
+/// them out of the way.
+#[test]
+fn the_same_long_look_is_not_needed_forever() {
+    let side = 40;
+    let key = |h: usize, x: usize, y: usize| format!("{h}:{x}:{y}");
+    for detour in [false, true] {
+        let mut db = Archipelago::in_memory(Options::default()).unwrap();
+        for h in 0..2 {
+            for (x, y) in (0..side * side).map(|i| (i / side, i % side)) {
+                for (dx, dy) in [(0, 1), (1, 0), (1, 1), (0, 2), (2, 0), (2, 1), (1, 2)] {
+                    if x + dx < side && y + dy < side {
+                        db.link(&key(h, x, y), &key(h, x + dx, y + dy)).unwrap();
+                    }
+                }
+            }
+        }
+        let (a, b) = (key(0, 0, 0), key(1, 0, 0));
+        let far = [key(0, side - 1, side - 1), key(1, side - 1, side - 1)];
+        let mut rng = Rng(3);
+        for round in 0..90 {
+            db.link(&a, &b).unwrap();
+            if detour {
+                db.link(&far[0], &far[1]).unwrap();
+            }
+            // New links in between start at the lowest level again.
+            for _ in 0..40 {
+                let mut any = || key(round % 2, rng.below(side), rng.below(side));
+                let (c, d) = (any(), any());
+                if c != d {
+                    db.link(&c, &d).unwrap();
+                }
+            }
+            let changes = db.unlink(&a, &b);
+            assert_eq!((changes.len(), db.connected(&a, &b)), (!detour as usize, detour));
+            assert_eq!(db.island(&a).unwrap().size, side * side * (1 + detour as usize));
+            db.check_all();
+            if detour {
+                // The detour goes, so that the next round starts afresh.
+                db.link(&a, &b).unwrap();
+                assert!(db.unlink(&far[0], &far[1]).is_empty());
+                db.check_all();
+            }
+        }
+        // All of it still comes apart as it should.
+        for x in 0..side {
+            db.unlink(&key(0, x, 0), &key(0, x, 1));
+            db.unlink(&key(0, x, 0), &key(0, x, 2));
+        }
+        db.check_all();
+    }
 }

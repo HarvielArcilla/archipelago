@@ -1000,6 +1000,132 @@ theorem handle_is_current {before since : List Use}
     | taken => simpa using ih (by simpa [freed] using none)
     | freed => simp [freed] at none
 
+/-- When the edges of a tree that are at level `i` move up, every edge of the tree is
+at level `i + 1` or higher. So the forest above holds this very tree, which can be
+copied whole. -/
+theorem raised_tree_is_whole {ι : Type} (level : ι → Nat) (i : Nat) (e : ι) :
+    i ≤ level e ↔ i + 1 ≤ (if level e = i then i + 1 else level e) ∧ i ≤ level e := by
+  split <;> omega
+
+/-! ## When to search in full -/
+
+/-- Goes through long looks, each with what it cost and the price of a full search in
+its place. The search follows once the looks that no search has made up for have cost
+as much. Gives what is still owed, and the total price of all searches. -/
+def rent : List (Nat × Nat) → Nat × Nat
+  | [] => (0, 0)
+  | (look, price) :: earlier =>
+    let (owed, paid) := rent earlier
+    if price ≤ owed + look then (owed + look - price, paid + price) else (owed + look, paid)
+
+/-- All searches together cost no more than all looks together. -/
+theorem searches_are_paid_for (looks : List (Nat × Nat)) :
+    (rent looks).1 + (rent looks).2 = (looks.map Prod.fst).sum := by
+  induction looks with
+  | nil => simp [rent]
+  | cons look earlier ih =>
+    simp only [rent, List.map_cons, List.sum_cons]
+    split <;> simp only <;> omega
+
+/-- If the same long look is needed again and again, then before long a search puts an
+end to it: what is owed never exceeds the highest price. -/
+theorem looks_come_to_an_end {most : Nat} (looks : List (Nat × Nat))
+    (h : ∀ l, l ∈ looks → l.1 ≤ l.2 ∧ l.2 ≤ most) : (rent looks).1 ≤ most := by
+  induction looks with
+  | nil => simp [rent]
+  | cons look earlier ih =>
+    have ih := ih fun l hl => h l (.tail _ hl)
+    have b := h look (.head _)
+    simp only [rent]
+    split <;> simp only <;> omega
+
+/-! ## Transactions -/
+
+/-- A condition on a new link is about the island that would result. It has the
+members of both islands, each once, so its size and totals are sums that are known
+before anything changes. -/
+theorem guard_is_exact {xs ys : List α} (hx : ∀ x, x ∈ xs ↔ Conn G u x)
+    (hy : ∀ x, x ∈ ys ↔ Conn G v x) (apart : ¬ Conn G u v) (count : α → Int) :
+    (∀ x, x ∈ xs ++ ys ↔ Conn (add G u v) u x) ∧ (∀ x, x ∈ xs → x ∉ ys) ∧
+      ((xs ++ ys).map count).sum = (xs.map count).sum + (ys.map count).sum := by
+  refine ⟨fun x => ?_, fun x p q => ?_, by simp⟩
+  · rw [List.mem_append, hx, hy, add_across]
+    constructor
+    · rintro (h | h)
+      · exact .inl h
+      · exact .inr (.inl ⟨.refl u, h⟩)
+    · rintro (h | ⟨_, h⟩ | ⟨h, _⟩)
+      · exact .inl h
+      · exact .inr h
+      · exact absurd h apart
+  · exact apart (((hx x).1 p).trans ((hy x).1 q).symm)
+
+/-- However many links come or go at once, an island without an end of any of them
+stays the same. So it is enough to note the names of the islands of the ends. -/
+theorem untouched_islands_stay {G H : Links α} {T : α → Prop}
+    (rest : ∀ x y, (G x y ↔ H x y) ∨ (T x ∧ T y)) (far : ∀ t, T t → ¬ Conn G a t) :
+    Conn H a b ↔ Conn G a b := by
+  constructor
+  · intro h
+    refine no_way_out (G := H) (S := fun x => Conn G a x) (fun x y e => ?_) (.refl a) h
+    rcases rest x y with same | ⟨tx, ty⟩
+    · have e := Conn.link (same.2 e)
+      exact ⟨fun p => p.trans e, fun p => p.trans e.symm⟩
+    · exact ⟨fun p => absurd p (far x tx), fun p => absurd p (far y ty)⟩
+  · intro h
+    refine (no_way_out (G := G) (S := fun x => Conn G a x ∧ Conn H a x) (fun x y e => ?_)
+      ⟨.refl a, .refl a⟩ h).2
+    have g := Conn.link e
+    rcases rest x y with same | ⟨tx, ty⟩
+    · have k := Conn.link (same.1 e)
+      exact ⟨fun p => ⟨p.1.trans g, p.2.trans k⟩, fun p => ⟨p.1.trans g.symm, p.2.trans k.symm⟩⟩
+    · exact ⟨fun p => absurd p.1 (far x tx), fun p => absurd p.1 (far y ty)⟩
+
+/-- A step gives the next state, and notes how to go back. -/
+abbrev Act (σ : Type) := σ → σ × (σ → σ)
+
+/-- Takes steps, and puts what it notes on top of `journal`. -/
+def act {σ : Type} : List (Act σ) → σ → List (σ → σ) → σ × List (σ → σ)
+  | [], s, journal => (s, journal)
+  | f :: fs, s, journal => act fs (f s).1 ((f s).2 :: journal)
+
+/-- Goes back over the latest `n` steps of a journal. -/
+def undo {σ : Type} : Nat → List (σ → σ) → σ → σ
+  | n + 1, back :: journal, s => undo n journal (back s)
+  | _, _, s => s
+
+/-- Going back over the steps in reverse order gives a state that nobody can tell
+from the first one, if that is true of each step. The trees may look different, so
+states are compared by what they answer. Older notes stay as they are, so this also
+holds for a part of a transaction. -/
+theorem undo_restores {σ : Type} {same : σ → σ → Prop} (refl : ∀ s, same s s)
+    (trans : ∀ {r s t}, same r s → same s t → same r t) (acts : List (Act σ))
+    (back : ∀ f, f ∈ acts → ∀ s, same ((f s).2 (f s).1) s)
+    (alike : ∀ f, f ∈ acts → ∀ s x y, same x y → same ((f s).2 x) ((f s).2 y))
+    (s : σ) (journal : List (σ → σ)) :
+    same (undo acts.length (act acts s journal).2 (act acts s journal).1) s := by
+  suffices H : ∀ (acts : List (Act σ)) (s : σ) (journal : List (σ → σ)) (k : Nat),
+      (∀ f, f ∈ acts → ∀ s, same ((f s).2 (f s).1) s) →
+      (∀ f, f ∈ acts → ∀ s x y, same x y → same ((f s).2 x) ((f s).2 y)) →
+      ∃ t, same t s ∧ undo (acts.length + k) (act acts s journal).2 (act acts s journal).1 =
+        undo k journal t by
+    obtain ⟨t, ht, e⟩ := H acts s journal 0 back alike
+    have : undo 0 journal t = t := by cases journal <;> rfl
+    rw [Nat.add_zero] at e
+    rw [e, this]
+    exact ht
+  intro acts
+  induction acts with
+  | nil => exact fun s journal k _ _ => ⟨s, refl s, by simp [act]⟩
+  | cons f fs ih =>
+    intro s journal k back alike
+    obtain ⟨t, ht, e⟩ := ih (f s).1 ((f s).2 :: journal) (k + 1)
+      (fun g hg => back g (.tail _ hg)) (fun g hg => alike g (.tail _ hg))
+    refine ⟨(f s).2 t, trans (alike f (.head _) s _ _ ht) (back f (.head _) s), ?_⟩
+    have n : (f :: fs).length + k = fs.length + (k + 1) := by simp; omega
+    rw [n]
+    exact e
+
 end Archipelago
 
 #print axioms Archipelago.add_across

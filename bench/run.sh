@@ -87,6 +87,12 @@ memory 500
 start_archipelago db --manual-clock
 "$bench" databases
 stop_archipelago
+start_archipelago alerts --manual-clock
+"$bench" alerts
+stop_archipelago
+start_archipelago guards
+"$bench" guards
+stop_archipelago
 start_archipelago dark --manual-clock
 ARCHIPELAGO=127.0.0.1:7401 "$bench" dark
 stop_archipelago
