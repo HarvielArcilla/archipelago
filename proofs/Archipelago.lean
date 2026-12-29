@@ -1126,6 +1126,221 @@ theorem undo_restores {σ : Type} {same : σ → σ → Prop} (refl : ∀ s, sam
     rw [n]
     exact e
 
+/-! ## What cannot be done better
+
+The theorems above say that something is enough. These say that no less would do. -/
+
+/-- What a full search and the looks before it cost if the look is needed `n` times
+and the search follows after `k` looks. After that, there is nothing left to see. -/
+def outlay (look price k n : Nat) : Nat := if n < k then n * look else k * look + price
+
+/-- Searching once looks have cost as much as a search (`k` is the first such time)
+costs at most twice what hindsight would, plus one look. Nobody has to know how often
+the look will be needed. -/
+theorem break_even {look price k : Nat} (first : (k - 1) * look < price ∨ k = 0)
+    (due : price ≤ k * look) (n : Nat) :
+    outlay look price k n ≤ 2 * min (n * look) price + look := by
+  unfold outlay
+  split
+  · have : n * look ≤ (k - 1) * look := Nat.mul_le_mul_right _ (by omega)
+    omega
+  · have : k * look ≤ n * look := Nat.mul_le_mul_right _ (by omega)
+    rcases first with first | rfl
+    · have : k * look ≤ (k - 1) * look + look := by
+        rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ (by omega)
+      omega
+    · omega
+
+/-- Whatever the rule, there is a case in which it pays twice what hindsight would, and
+more than that unless it searches exactly when looks have cost as much as a search. So
+the factor of two cannot be improved, and the price has to be the true one. -/
+theorem break_even_is_optimal (look price k : Nat) :
+    2 * min (k * look) price ≤ outlay look price k k ∧
+      (k * look ≠ price → 2 * min (k * look) price < outlay look price k k) := by
+  simp only [outlay, Nat.lt_irrefl, if_false]
+  omega
+
+/-- If everything in `A` has a hole in `B` and no two share one, `B` is as long. -/
+theorem holes_suffice {β : Type} {R : α → β → Prop} : ∀ {A : List α} {B : List β},
+    (∀ a, a ∈ A → ∃ b, b ∈ B ∧ R a b) →
+    A.Pairwise (fun a a' => ∀ b, ¬(R a b ∧ R a' b)) → A.length ≤ B.length
+  | [], _, _, _ => by simp
+  | a :: A, B, has, alone => by
+    classical
+    obtain ⟨b, hb, r⟩ := has a (.head _)
+    rw [List.pairwise_cons] at alone
+    have := holes_suffice (A := A) (B := B.erase b) (fun a' ha' => by
+      obtain ⟨b', hb', r'⟩ := has a' (.tail _ ha')
+      have ne : b' ≠ b := fun e => alone.1 a' ha' b ⟨r, e ▸ r'⟩
+      exact ⟨b', (List.mem_erase_of_ne ne).2 hb', r'⟩) alone.2
+    rw [List.length_erase_of_mem hb] at this
+    have := List.length_pos_of_mem hb
+    simp only [List.length_cons]
+    omega
+
+/-- The links in a list. -/
+def among (L : List (α × α)) : Links α := fun a b => (a, b) ∈ L
+
+theorem among_cons {L : List (α × α)} :
+    Conn (among ((u, v) :: L)) a b ↔ Conn (add (among L) u v) a b := by
+  constructor <;> refine Conn.mono fun x y e => ?_
+  · rcases List.mem_cons.1 e with e | e
+    · exact .inr (by simpa using e)
+    · exact .inl e
+  · rcases e with e | ⟨rfl, rfl⟩
+    · exact .tail _ e
+    · exact .head _
+
+/-- Each link joins at most two islands, so among the things `R` at least
+`R.length - L.length` are left on islands of their own. -/
+theorem links_leave_apart {R : List α} (once : R.Nodup) : ∀ L : List (α × α),
+    ∃ A : List α, (∀ a, a ∈ A → a ∈ R) ∧ A.Pairwise (fun a b => ¬ Conn (among L) a b) ∧
+      R.length ≤ L.length + A.length
+  | [] => by
+    refine ⟨R, fun _ h => h, once.imp fun ne h => ?_, by simp⟩
+    cases h with
+    | refl => exact ne rfl
+    | step e _ => simp [among] at e
+  | (u, v) :: L => by
+    classical
+    obtain ⟨A, sub, apart, long⟩ := links_leave_apart once L
+    have lose : ∀ A : List α, A.Pairwise (fun a b => ¬ Conn (among L) a b) →
+        A.length ≤ (A.filter fun x => ¬ Conn (among L) u x).length + 1 := by
+      intro A
+      induction A with
+      | nil => simp
+      | cons a A ih =>
+        intro apart
+        rw [List.pairwise_cons] at apart
+        by_cases c : Conn (among L) u a
+        · have : (A.filter fun x => ¬ Conn (among L) u x) = A :=
+            List.filter_eq_self.2 fun x hx => by
+              simpa using fun h => apart.1 x hx (c.symm.trans h)
+          rw [List.filter_cons_of_neg (by simpa using c), this]
+          simp
+        · have := ih apart.2
+          simp only [List.filter_cons, c, not_false_eq_true, decide_true, if_true,
+            List.length_cons]
+          omega
+    refine ⟨A.filter fun x => ¬ Conn (among L) u x, fun a h => sub a (List.mem_filter.1 h).1,
+      (apart.sublist List.filter_sublist).imp_of_mem fun ha hb no h => ?_, ?_⟩
+    · have ha := of_decide_eq_true (List.mem_filter.1 ha).2
+      have hb := of_decide_eq_true (List.mem_filter.1 hb).2
+      rcases add_across.1 (among_cons.1 h) with h | h | h
+      · exact no h
+      · exact ha h.1.symm
+      · exact hb h.2
+    · have := lose A apart
+      simp only [List.length_cons]
+      omega
+
+/-- Links of which each joined two islands when it was added. -/
+inductive Forest : List (α × α) → Prop
+  | nil : Forest []
+  | cons {L u v} : ¬ Conn (among L) u v → Forest L → Forest ((u, v) :: L)
+
+theorem forest_leaves_few {R : List α} {L : List (α × α)} (forest : Forest L)
+    (inside : ∀ e, e ∈ L → e.1 ∈ R ∧ e.2 ∈ R) :
+    ∃ S : List α, L.length + S.length = R.length ∧
+      ∀ x, x ∈ R → ∃ s, s ∈ S ∧ Conn (among L) x s := by
+  classical
+  induction forest with
+  | nil => exact ⟨R, by simp, fun x h => ⟨x, h, .refl x⟩⟩
+  | @cons L u v new _ ih =>
+    obtain ⟨S, size, all⟩ := ih fun e h => inside e (.tail _ h)
+    obtain ⟨s, hs, us⟩ := all u (inside _ (.head _)).1
+    obtain ⟨t, ht, vt⟩ := all v (inside _ (.head _)).2
+    have ne : t ≠ s := fun e => new (us.trans (e ▸ vt).symm)
+    refine ⟨S.erase s, ?_, fun x hx => ?_⟩
+    · have := List.length_pos_of_mem hs
+      rw [List.length_erase_of_mem hs, List.length_cons]
+      omega
+    · obtain ⟨r, hr, xr⟩ := all x hx
+      by_cases e : r = s
+      · subst e
+        exact ⟨t, (List.mem_erase_of_ne ne).2 ht,
+          among_cons.2 (add_across.2 (.inr (.inl ⟨xr.trans us.symm, vt⟩)))⟩
+      · exact ⟨r, (List.mem_erase_of_ne e).2 hr, among_cons.2 (add_across.2 (.inl xr))⟩
+
+/-- No set of links with the same islands is smaller than a spanning forest. So what a
+shard sends to the coordinator is the shortest list of links that will do. -/
+theorem forest_is_smallest {L L' : List (α × α)} (forest : Forest L)
+    (same : ∀ a b, Conn (among L) a b ↔ Conn (among L') a b) : L.length ≤ L'.length := by
+  classical
+  -- The ends of the forest's links, each once.
+  let ends := L.flatMap fun e => [e.1, e.2]
+  obtain ⟨R, once, all⟩ : ∃ R : List α, R.Nodup ∧ ∀ x, x ∈ ends → x ∈ R := by
+    generalize ends = xs
+    induction xs with
+    | nil => exact ⟨[], .nil, by simp⟩
+    | cons x xs ih =>
+      obtain ⟨R, once, all⟩ := ih
+      by_cases h : x ∈ R
+      · exact ⟨R, once, fun y hy => (List.mem_cons.1 hy).elim (· ▸ h) (all y)⟩
+      · exact ⟨x :: R, List.nodup_cons.2 ⟨h, once⟩, fun y hy =>
+          (List.mem_cons.1 hy).elim (· ▸ .head _) fun hy => .tail _ (all y hy)⟩
+  obtain ⟨S, size, near⟩ := forest_leaves_few (R := R) forest fun e he =>
+    ⟨all _ (List.mem_flatMap.2 ⟨e, he, by simp⟩), all _ (List.mem_flatMap.2 ⟨e, he, by simp⟩)⟩
+  obtain ⟨A, sub, apart, long⟩ := links_leave_apart once L'
+  have := holes_suffice (R := Conn (among L)) (fun a ha => near a (sub a ha))
+    (apart.imp fun no b ⟨h, k⟩ => no ((same _ _).1 (h.trans k.symm)))
+  omega
+
+def Block.AtMost {ε : Type} (m k : Nat) : (h : Nat) → Block ε h → Prop
+  | 0, entries => List.length entries ≤ m
+  | h + 1, kids => List.length kids ≤ k ∧
+      ∀ b ∈ (show List (Block ε h) from kids), Block.AtMost m k h b
+
+/-- A tree of height `h` has room for `m * k ^ h` entries, however it is arranged. So
+the height grows as the logarithm at the least, too: with blocks of these sizes, no
+tree gets to the root in fewer steps than the logarithm of its length to base `k`. -/
+theorem no_tree_is_lower {ε : Type} {m k : Nat} :
+    ∀ {h : Nat} {b : Block ε h}, b.AtMost m k h → (b.flatten h).length ≤ m * k ^ h
+  | 0, _, small => by simpa [Block.flatten, Block.AtMost] using small
+  | h + 1, kids, ⟨few, small⟩ => by
+    have each : ∀ ks : List (Block ε h), (∀ b ∈ ks, Block.AtMost m k h b) →
+        (Block.flatten (h + 1) ks).length ≤ List.length ks * (m * k ^ h) := by
+      intro ks
+      induction ks with
+      | nil => simp [Block.flatten]
+      | cons b ks ih =>
+        intro small
+        have h1 := no_tree_is_lower (small b (.head _))
+        have h2 := ih fun b m => small b (.tail _ m)
+        simp only [Block.flatten, List.flatMap_cons, List.length_append, List.length_cons,
+          Nat.succ_mul] at *
+        omega
+    calc (Block.flatten (h + 1) kids).length
+        ≤ List.length kids * (m * k ^ h) := each kids small
+      _ ≤ k * (m * k ^ h) := Nat.mul_le_mul_right _ few
+      _ = m * k ^ (h + 1) := by rw [Nat.pow_succ]; ac_rfl
+
+/-- Whatever the encoding, `b` bits tell at most `2 ^ b` states apart. -/
+theorem bits_needed {σ : Type} {states : List σ} (once : states.Nodup) {b : Nat}
+    (encode : σ → Nat) (short : ∀ s, encode s < 2 ^ b)
+    (exact : ∀ s t, encode s = encode t → s = t) : states.length ≤ 2 ^ b := by
+  have := holes_suffice (R := fun s n => encode s = n) (A := states) (B := List.range (2 ^ b))
+    (fun s _ => ⟨_, List.mem_range.2 (short s), rfl⟩)
+    (once.imp fun ne _ ⟨h, k⟩ => ne (exact _ _ (h.trans k.symm)))
+  simpa using this
+
+/-- A deadline `s` or `t` shares a word with other fields, which are the same in both
+words and take the lower `2 ^ k`. The larger word is then the one with the later
+deadline, so one atomic maximum renews a link and leaves the rest alone. -/
+theorem packed_order {k rest : Nat} (s t : Nat) (small : rest < 2 ^ k) :
+    max (s * 2 ^ k + rest) (t * 2 ^ k + rest) = max s t * 2 ^ k + rest ∧
+      (max s t * 2 ^ k + rest) / 2 ^ k = max s t ∧
+      (max s t * 2 ^ k + rest) % 2 ^ k = rest := by
+  refine ⟨?_, ?_, ?_⟩
+  · rcases Nat.le_total s t with h | h
+    · have := Nat.mul_le_mul_right (2 ^ k) h
+      rw [Nat.max_eq_right h]; omega
+    · have := Nat.mul_le_mul_right (2 ^ k) h
+      rw [Nat.max_eq_left h]; omega
+  · rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt small,
+      Nat.zero_add]
+  · rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt small]
+
 end Archipelago
 
 #print axioms Archipelago.add_across
@@ -1144,3 +1359,9 @@ end Archipelago
 #print axioms Archipelago.slices_agree
 #print axioms Archipelago.swap_is_invisible
 #print axioms Archipelago.handle_is_current
+#print axioms Archipelago.break_even
+#print axioms Archipelago.break_even_is_optimal
+#print axioms Archipelago.forest_is_smallest
+#print axioms Archipelago.no_tree_is_lower
+#print axioms Archipelago.bits_needed
+#print axioms Archipelago.packed_order

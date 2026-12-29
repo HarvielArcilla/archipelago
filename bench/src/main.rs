@@ -624,6 +624,48 @@ fn worlds() -> [World; 3] {
     [world::fraud(100_000, 40_000), world::fleet(50_000, 200_000), world::outage(200_000, 200_000)]
 }
 
+/// A link between two dense halves is cut and put back over and over. Each time, the
+/// other links of a half have to be ruled out, or the detour found among them.
+fn repeat() {
+    println!("\n### The same link fails 400 times\n");
+    println!("Two dense halves with one or two links in between. In process. In ms.\n");
+    println!("| nodes | links | links between | all cuts | median | slowest |");
+    println!("|---|---|---|---|---|---|");
+    for (side, reach, between) in [(220, 2, 1), (220, 2, 2), (60, 5, 1), (60, 5, 2)] {
+        let mut db = archipelago::Archipelago::in_memory(Default::default()).unwrap();
+        let key = |h: usize, x: usize, y: usize| format!("{h}:{x}:{y}");
+        let mut links = between;
+        for (h, x, y) in (0..2 * side * side).map(|i| (i / side / side, i / side % side, i % side)) {
+            for (dx, dy) in (1..(reach + 1) * (reach + 1)).map(|i| (i / (reach + 1), i % (reach + 1))) {
+                if x + dx < side && y + dy < side {
+                    db.link(&key(h, x, y), &key(h, x + dx, y + dy)).unwrap();
+                    links += 1;
+                }
+            }
+        }
+        let ends = [side / 2, side - 1].map(|at| [0, 1].map(|h| key(h, at, at)));
+        for [a, b] in &ends[..between] {
+            db.link(a, b).unwrap();
+        }
+        let mut times = Times(vec![]);
+        for round in 0..400 {
+            let [a, b] = &ends[round % between];
+            let t = Instant::now();
+            db.unlink(a, b);
+            times.0.push(t.elapsed().as_nanos() as u64);
+            assert_eq!(db.connected(a, b), between == 2);
+            db.link(a, b).unwrap();
+        }
+        println!(
+            "| {} | {links} | {between} | {:.0} | {:.4} | {:.1} |",
+            2 * side * side,
+            times.mean() * times.0.len() as f64 / 1e3,
+            times.us(0.5) / 1e3,
+            times.us(1.0) / 1e3,
+        );
+    }
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
@@ -658,6 +700,7 @@ fn main() {
         }
         "social" => social::run(),
         "memory" => memory(),
+        "repeat" => repeat(),
         "shards" => shards(),
         "dark" => {
             let mut stores: Vec<Box<dyn Store>> = vec![Box::new(Server::new(&env("ARCHIPELAGO")))];

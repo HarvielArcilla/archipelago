@@ -1,6 +1,6 @@
 [package]
 name = "archipelago"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Always know what's connected. A database for connections that change."
 authors = ["Harviel Arcilla"]

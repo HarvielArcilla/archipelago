@@ -14,8 +14,19 @@ const LEVELS: usize = 11;
 /// slot comes up is soon enough. Lean: slot_comes_first.
 #[derive(Clone, Copy)]
 pub(crate) struct Timer {
-    pub link: u32,
-    pub generation: u32,
+    /// The link number, in halves so that a timer takes only six bytes.
+    link: [u16; 2],
+    pub generation: u16,
+}
+
+impl Timer {
+    pub fn new(link: u32, generation: u16) -> Self {
+        Timer { link: [link as u16, (link >> 16) as u16], generation }
+    }
+
+    pub fn link(self) -> u32 {
+        self.link[0] as u32 | (self.link[1] as u32) << 16
+    }
 }
 
 pub(crate) struct Timers {
@@ -38,7 +49,13 @@ impl Timers {
         let level = (63 - (self.now ^ due).leading_zeros()) / BITS;
         let slot = due >> (level * BITS) & 63;
         self.used[level as usize] |= 1 << slot;
-        self.slots[(level << BITS) as usize + slot as usize].push(timer);
+        let slot = &mut self.slots[(level << BITS) as usize + slot as usize];
+        if slot.len() == slot.capacity() {
+            // Growing by an eighth copies each timer nine times at most, and leaves
+            // little room unused.
+            slot.reserve_exact((slot.len() / 8).max(4));
+        }
+        slot.push(timer);
     }
 
     /// What `set` counts from.
@@ -112,21 +129,21 @@ mod tests {
             for round in 0..20_000u32 {
                 if random() % 3 > 0 {
                     let due = now + 1 + random() % (1 << (random() % 40));
-                    timers.set(Timer { link: round, generation: 0 }, due);
+                    timers.set(Timer::new(round, 0), due);
                     waiting.insert(round, due);
                 }
                 let to = now + random() % (1 << (random() % 24));
                 let mut ring = |t: Timer| {
                     // Now and then a link is renewed before its slot comes up.
-                    let due = waiting.get_mut(&t.link).expect("rings once");
+                    let due = waiting.get_mut(&t.link()).expect("rings once");
                     *due += if random() % 8 == 0 { random() % 5000 } else { 0 };
                     if *due > to {
                         return Some(*due);
                     }
-                    waiting.remove(&t.link);
-                    let again = t.link.is_multiple_of(4) && random() & 1 == 0;
+                    waiting.remove(&t.link());
+                    let again = t.link().is_multiple_of(4) && random() & 1 == 0;
                     again.then(|| {
-                        waiting.insert(t.link, to + 5);
+                        waiting.insert(t.link(), to + 5);
                         to + 5
                     })
                 };
@@ -136,7 +153,7 @@ mod tests {
                 assert!(waiting.values().all(|&due| due > now));
             }
             timers.advance(u64::MAX - 1, usize::MAX, |t| {
-                waiting.remove(&t.link).unwrap();
+                waiting.remove(&t.link()).unwrap();
                 None
             });
             assert!(waiting.is_empty());

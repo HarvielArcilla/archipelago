@@ -16,7 +16,7 @@ use crate::tour::{arc, Block, Dense, Sparse, Table, Total, Tours, ARC, MARK, SPA
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// How many counters every vertex has.
 pub(crate) const COUNTERS: usize = 4;
@@ -65,14 +65,25 @@ pub(crate) struct Edge {
     pub ends: [u32; 2],
     next: [u32; 2],
     prev: [u32; 2],
-    /// The link is alive while the clock is below this. Atomic so that clients
-    /// can renew links at the same time. Lean: renew_comm.
-    pub deadline: AtomicU64,
-    /// Distinguishes links that reuse a number.
-    pub generation: u32,
-    level: u8,
-    pub kind: Kind,
+    /// From the top: 44 bits for the deadline, 13 for the generation, 5 for the
+    /// level and 2 for the kind. The deadline is atomic so that clients can renew
+    /// links at the same time. The rest changes only while nobody else is here, so
+    /// the larger of two words is the one with the later deadline.
+    /// Lean: renew_comm, packed_order.
+    word: AtomicU64,
 }
+
+/// A deadline that never comes.
+pub(crate) const FOREVER: u64 = u64::MAX;
+/// The last time that fits, about 557 years after the start. Whatever is due later
+/// lasts forever.
+pub(crate) const LAST: u64 = (1 << 44) - 2;
+const TIME: u32 = 20;
+const GENERATION: u32 = 7;
+const LEVEL: u32 = 2;
+/// How many generations there are before they repeat. A timer may then take a link
+/// for its own, but it still rings only when that link is due.
+const GENERATIONS: u64 = 1 << (TIME - GENERATION);
 
 impl Edge {
     fn side(&self, v: u32) -> usize {
@@ -80,6 +91,62 @@ impl Edge {
     }
     pub fn other(&self, v: u32) -> u32 {
         self.ends[0] ^ self.ends[1] ^ v
+    }
+
+    fn word(&self) -> u64 {
+        self.word.load(Relaxed)
+    }
+
+    /// The link is alive while the clock is below this.
+    pub fn deadline(&self) -> u64 {
+        match self.word() >> TIME {
+            time if time > LAST => FOREVER,
+            time => time,
+        }
+    }
+
+    /// Moves the deadline to `deadline` unless it is later already. Returns what it
+    /// was before.
+    pub fn renew(&self, deadline: u64) -> u64 {
+        let rest = self.word() & ((1 << TIME) - 1);
+        let old = self.word.fetch_max(deadline.min(LAST + 1) << TIME | rest, Relaxed) >> TIME;
+        if old > LAST {
+            FOREVER
+        } else {
+            old
+        }
+    }
+
+    /// Moves the deadline, also to an earlier time.
+    pub fn set_deadline(&mut self, deadline: u64) {
+        self.set(TIME, 44, deadline.min(LAST + 1));
+    }
+
+    /// Distinguishes links that reuse a number.
+    pub fn generation(&self) -> u16 {
+        (self.word() >> GENERATION & (GENERATIONS - 1)) as u16
+    }
+
+    pub fn kind(&self) -> Kind {
+        [Kind::Absent, Kind::Idle, Kind::Spare, Kind::Tree][(self.word() & 3) as usize]
+    }
+
+    fn level(&self) -> usize {
+        (self.word() >> LEVEL & 31) as usize
+    }
+
+    fn set(&mut self, from: u32, bits: u32, value: u64) {
+        debug_assert!(value >> bits == 0);
+        let word = self.word.get_mut();
+        *word = *word & !(((1 << bits) - 1) << from) | value << from;
+    }
+
+    fn set_kind(&mut self, kind: Kind) {
+        self.set(0, 2, kind as u64);
+    }
+
+    fn set_level(&mut self, level: usize) {
+        self.set(LEVEL, 5, level as u64);
     }
 }
 
@@ -133,9 +200,19 @@ const READ_ALL: usize = if cfg!(tiny_blocks) { 4 } else { 32 };
 /// Looks at more spares than this count as long.
 const LONG_LOOK: u64 = if cfg!(tiny_blocks) { 4 } else { 4096 };
 
-/// About how many times as long as looking at a spare it takes a full search to deal
-/// with a spare or a vertex.
-const SEARCH_COST: u64 = 8;
+/// What it takes to move everything that a look saw up a level, for each spare and
+/// vertex, in units of looking at one spare. Measured, not guessed: no rule is better
+/// in the worst case than to pay when looks have cost as much as this, and any other
+/// price is worse. Lean: break_even_is_optimal.
+///
+/// If the look proved that there is no way out, lists of spares move whole.
+const MOVE_ALL: u64 = 1;
+/// Otherwise they move one by one.
+const MOVE_SEEN: u64 = 5;
+
+/// A tree of up to this many vertices for each spare that was looked at is copied in
+/// one piece.
+const COPY_REACH: u64 = 8;
 
 enum Glance {
     Found(u32),
@@ -205,20 +282,34 @@ impl<T: Total, P: Table> Level<T, P> {
         }
     }
 
-    /// Every edge of this level inside or at the tree `small`: takes the tree
-    /// edges, then spares until one leaves the tree. Returns the edges to move
-    /// up and the one that leaves, if any.
-    fn harvest(&mut self, edges: &mut [Edge], small: Block) -> (Vec<u32>, Vec<u32>, Option<u32>) {
+    /// The spares that a look from `end` sees before it gets to `last`.
+    fn seen_before(&self, edges: &[Edge], end: u32, last: u32) -> Vec<u32> {
+        let mut seen = Vec::new();
+        self.tours.visit_from(end, SPARE, &mut |x| {
+            let mut e = self.spares.get(x);
+            while e != 0 && e - 1 != last {
+                seen.push(e - 1);
+                let edge = &edges[e as usize - 1];
+                e = edge.next[edge.side(x)];
+            }
+            e == 0
+        });
+        seen
+    }
+
+    /// Takes the tree edges of this level in the tree `small`.
+    fn harvest_trees(&mut self, small: Block) -> Vec<u32> {
         let mut trees = Vec::new();
         // Changing marks never restructures a tree, so `small` stays its root.
         while let Some(a) = self.tours.find_mark(small, TREE_HERE) {
             self.tours.set_mark(a, false);
             trees.push((a & !ARC) >> 1);
         }
-        let (spares, found) = self.harvest_spares(edges, small);
-        (trees, spares, found)
+        trees
     }
 
+    /// Takes the spares at the tree `small` until one leaves it. Returns those to
+    /// move up and the one that leaves, if any.
     fn harvest_spares(&mut self, edges: &mut [Edge], small: Block) -> (Vec<u32>, Option<u32>) {
         let mut spares = Vec::new();
         while let Some(x) = self.tours.find_mark(small, SPARE) {
@@ -338,7 +429,7 @@ impl Graph {
 
     /// The ends of every tree edge.
     pub fn forest(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
-        self.edges.iter().filter(|e| e.kind == Kind::Tree).map(|e| e.ends)
+        self.edges.iter().filter(|e| e.kind() == Kind::Tree).map(|e| e.ends)
     }
 
     pub fn holds(&self, v: u32) -> bool {
@@ -411,6 +502,10 @@ impl Graph {
         self.next_name = next;
     }
 
+    pub fn edge_mut(&mut self, e: u32) -> &mut Edge {
+        &mut self.edges[e as usize]
+    }
+
     /// Every edge there has been, by number.
     pub fn edges(&self) -> &[Edge] {
         &self.edges
@@ -419,10 +514,12 @@ impl Graph {
     /// Records edge `e`, which must be a number no longer in use or the next new
     /// one. It has to become [`idle`](Self::idle) or be [inserted](Self::insert).
     pub fn record(&mut self, e: u32, ends: [u32; 2], deadline: u64) {
-        let mut edge = Edge { ends, deadline: AtomicU64::new(deadline), ..Edge::default() };
+        let mut edge = Edge { ends, ..Edge::default() };
+        edge.set_deadline(deadline);
         if let Some(old) = self.edges.get_mut(e as usize) {
-            debug_assert_eq!(old.kind, Kind::Absent);
-            edge.generation = old.generation.wrapping_add(1);
+            debug_assert_eq!(old.kind(), Kind::Absent);
+            let generation = (old.generation() as u64 + 1) % GENERATIONS;
+            edge.set(GENERATION, TIME - GENERATION, generation);
             *old = edge;
         } else {
             debug_assert_eq!(self.edges.len(), e as usize);
@@ -432,14 +529,14 @@ impl Graph {
 
     /// Lists an absent edge without connecting anything.
     pub fn idle(&mut self, e: u32) {
-        self.edges[e as usize].kind = Kind::Idle;
+        self.edges[e as usize].set_kind(Kind::Idle);
         enlist(&mut self.rest, &mut self.edges, e);
     }
 
     /// Makes an idle edge absent.
     pub fn drop_idle(&mut self, e: u32) {
-        debug_assert_eq!(self.edges[e as usize].kind, Kind::Idle);
-        self.edges[e as usize].kind = Kind::Absent;
+        debug_assert_eq!(self.edges[e as usize].kind(), Kind::Idle);
+        self.edges[e as usize].set_kind(Kind::Absent);
         delist(&mut self.rest, &mut self.edges, e);
     }
 
@@ -461,13 +558,13 @@ impl Graph {
     /// increasing order.
     pub fn insert(&mut self, e: u32) -> Option<Change> {
         // It may have been here before, and got to a higher level.
-        self.edges[e as usize].level = 0;
+        self.edges[e as usize].set_level(0);
         let ends = self.edges[e as usize].ends;
         self.savings = self.savings.saturating_add(self.glance);
         let [u, v] = ends;
         let (ru, rv) = (self.root(u), self.root(v));
         if ru == rv {
-            self.edges[e as usize].kind = Kind::Spare;
+            self.edges[e as usize].set_kind(Kind::Spare);
             self.base.add_spare(&mut self.edges, e); // Lean: add_inside
             return None;
         }
@@ -475,7 +572,7 @@ impl Graph {
         let rank = |r| (self.size(r), Reverse(self.name(r)));
         let (kept, absorbed) = if rank(ru) > rank(rv) { (ru, rv) } else { (rv, ru) };
         let (kept, absorbed) = (self.name(kept), self.name(absorbed));
-        self.edges[e as usize].kind = Kind::Tree;
+        self.edges[e as usize].set_kind(Kind::Tree);
         enlist(&mut self.rest, &mut self.edges, e);
         self.tell(true, e);
         let root = self.base.tours.link(u, v, e, true); // Lean: add_across
@@ -492,10 +589,10 @@ impl Graph {
 
     /// Removes edge `e`, which must be a spare or a tree edge.
     pub fn remove(&mut self, e: u32) -> Option<Change> {
-        let Edge { ends: [u, v], kind, level, .. } = self.edges[e as usize];
-        let level = level as usize;
+        let edge = &self.edges[e as usize];
+        let ([u, v], kind, level) = (edge.ends, edge.kind(), edge.level());
         self.savings = self.savings.saturating_add(self.glance);
-        self.edges[e as usize].kind = Kind::Absent;
+        self.edges[e as usize].set_kind(Kind::Absent);
         if kind == Kind::Spare {
             at!(mut self, level, l => l.remove_spare(&mut self.edges, e)); // Lean: remove_spare
             self.tidy(u, v, level);
@@ -547,15 +644,16 @@ impl Graph {
         // Lean: spares_go_first.
         let mut trees = Vec::new();
         for &e in dead {
-            let Edge { ends: [u, v], kind, level, .. } = self.edges[e as usize];
-            self.edges[e as usize].kind = Kind::Absent;
+            let edge = &self.edges[e as usize];
+            let ([u, v], kind, level) = (edge.ends, edge.kind(), edge.level());
+            self.edges[e as usize].set_kind(Kind::Absent);
             if kind == Kind::Tree {
                 delist(&mut self.rest, &mut self.edges, e);
                 self.tell(false, e);
                 trees.push(e);
             } else {
-                at!(mut self, level as usize, l => l.remove_spare(&mut self.edges, e));
-                self.tidy(u, v, level as usize);
+                at!(mut self, level, l => l.remove_spare(&mut self.edges, e));
+                self.tidy(u, v, level);
             }
         }
         if trees.is_empty() {
@@ -563,7 +661,7 @@ impl Graph {
         }
 
         // The trees that fall apart, per level: each edge with its tree.
-        let level = |g: &Self, e: u32| g.edges[e as usize].level as usize;
+        let level = |g: &Self, e: u32| g.edges[e as usize].level();
         let top = trees.iter().map(|&e| level(self, e)).max().unwrap_or(0);
         let mut cuts: Vec<Vec<(u64, u32)>> = Vec::new();
         for i in 0..=top {
@@ -588,7 +686,7 @@ impl Graph {
             let root = self.root(self.edges[group[0].1 as usize].ends[0]);
             if group.len() * READ_ALL >= self.size(root) {
                 let edges = &self.edges;
-                self.base.tours.cut_many(root, |e| edges[e as usize].kind == Kind::Absent);
+                self.base.tours.cut_many(root, |e| edges[e as usize].kind() == Kind::Absent);
             } else {
                 group.iter().for_each(|&(_, e)| self.base.tours.cut(e));
             }
@@ -751,10 +849,11 @@ impl Graph {
         if looked > LONG_LOOK {
             self.owed += looked;
             let size = at!(self, i, l => l.tours.size(small)) as u64;
-            let price = SEARCH_COST * (looked + size);
+            let each = if matches!(seen, Glance::NothingThere) { MOVE_ALL } else { MOVE_SEEN };
+            let price = each * (looked + size);
             if self.owed >= price {
                 self.owed -= price;
-                return self.search(small, i, looked, matches!(seen, Glance::NothingThere));
+                return self.search(small, i, looked, end, seen);
             }
         }
         match seen {
@@ -763,52 +862,86 @@ impl Graph {
                 Some(e)
             }
             Glance::NothingThere => None, // Lean: no_way_out
-            Glance::GaveUp => self.search(small, i, looked, false),
+            Glance::GaveUp => self.search(small, i, looked, end, seen),
         }
     }
 
     /// The full search. Everything it inspects in vain moves up a level, which
     /// pays for it. Lean: smaller_half_fits, few_levels.
     ///
-    /// Comes after a look at `looked` spares, which found that there is no way out
-    /// if `closed`.
-    fn search(&mut self, small: Block, i: usize, looked: u64, closed: bool) -> Option<u32> {
+    /// Comes after a look at `looked` spares from `end`, and takes over what it saw.
+    fn search(
+        &mut self,
+        small: Block,
+        i: usize,
+        looked: u64,
+        end: u32,
+        seen: Glance,
+    ) -> Option<u32> {
+        // What the look saw in vain has to move, not what some other order would
+        // find first. Otherwise the next look sees it all again.
+        let known = match seen {
+            Glance::Found(e) => Some((at!(self, i, l => l.seen_before(&self.edges, end, e)), e)),
+            _ => None,
+        };
         // Copying takes time for each vertex, also where no edge has to move.
         let size = at!(self, i, l => l.tours.size(small)) as u64;
-        if size > 1 && size <= SEARCH_COST * looked {
-            return self.search_whole(small, i, closed);
+        if size > 1 && size <= COPY_REACH * looked {
+            if self.raise_whole(small, i, matches!(seen, Glance::NothingThere)) {
+                return None;
+            }
+        } else {
+            let trees = at!(mut self, i, l => l.harvest_trees(small));
+            self.make_level(i + 1);
+            let up = &mut self.upper[i];
+            for &e in &trees {
+                let [a, b] = self.edges[e as usize].ends;
+                self.edges[e as usize].set_level(i + 1);
+                up.ensure(a);
+                up.ensure(b);
+                up.tours.link(a, b, e, true);
+            }
         }
-        let (trees, spares, found) = at!(mut self, i, l => l.harvest(&mut self.edges, small));
-        if self.upper.len() == i {
-            self.upper.push(Level::new());
+        if let Some((seen, last)) = known {
+            for e in seen {
+                // Seen from both ends, it comes up twice.
+                if self.edges[e as usize].level() == i {
+                    at!(mut self, i, l => l.remove_spare(&mut self.edges, e));
+                    self.raise_spare(e, i);
+                }
+            }
+            at!(mut self, i, l => l.remove_spare(&mut self.edges, last));
+            return Some(last);
         }
-        let up = &mut self.upper[i];
-        for &e in &trees {
-            let [a, b] = self.edges[e as usize].ends;
-            self.edges[e as usize].level = i as u8 + 1;
-            up.ensure(a);
-            up.ensure(b);
-            up.tours.link(a, b, e, true);
-        }
-        for &e in &spares {
-            self.edges[e as usize].level = i as u8 + 1;
-            up.add_spare(&mut self.edges, e);
-        }
+        let (spares, found) = at!(mut self, i, l => l.harvest_spares(&mut self.edges, small));
+        spares.into_iter().for_each(|e| self.raise_spare(e, i));
         found
     }
 
-    /// Like [`search`](Self::search), but moves the tree in one piece. Once its
-    /// edges have moved up, the tree above is the same tree, whatever parts of it
-    /// there were before. Lean: raised_tree_is_whole.
-    fn search_whole(&mut self, small: Block, i: usize, closed: bool) -> Option<u32> {
-        if self.upper.len() == i {
+    fn make_level(&mut self, i: usize) {
+        if self.upper.len() < i {
             self.upper.push(Level::new());
         }
+    }
+
+    fn raise_spare(&mut self, e: u32, i: usize) {
+        self.edges[e as usize].set_level(i + 1);
+        self.upper[i].add_spare(&mut self.edges, e);
+    }
+
+    /// Moves the edges of the tree `small` up a level in one piece. Once they have
+    /// moved, the tree above is the same tree, whatever parts of it there were
+    /// before. Lean: raised_tree_is_whole.
+    ///
+    /// Its spares go along if the tree is `closed`, that is, if none leaves it.
+    /// Returns whether they did.
+    fn raise_whole(&mut self, small: Block, i: usize, closed: bool) -> bool {
+        self.make_level(i + 1);
         let mut walk = at!(self, i, l => l.tours.walk(small));
         at!(mut self, i, l => l.tours.clear_marks(small, TREE_HERE));
         let marked = |s: u32| s & MARK != 0;
         for &s in walk.iter().filter(|&&s| s & ARC != 0 && marked(s)) {
-            self.edges[((s & !ARC & !MARK) >> 1) as usize].level = i as u8 + 1;
+            self.edges[((s & !ARC & !MARK) >> 1) as usize].set_level(i + 1);
         }
         if closed {
             // So do all spares, a list at a time.
@@ -829,20 +962,12 @@ impl Graph {
                 up.spares.get(e) != 0
             } else {
                 // One arc carries the mark.
-                e & 1 == 0 && self.edges[((e & !ARC) >> 1) as usize].level == i as u8 + 1
+                e & 1 == 0 && self.edges[((e & !ARC) >> 1) as usize].level() == i + 1
             };
             *s = if mark { e | MARK } else { e };
         }
         up.tours.replace(&walk);
-        if closed {
-            return None;
-        }
-        let (spares, found) = at!(mut self, i, l => l.harvest_spares(&mut self.edges, small));
-        for &e in &spares {
-            self.edges[e as usize].level = i as u8 + 1;
-            self.upper[i].add_spare(&mut self.edges, e);
-        }
-        found
+        closed
     }
 
     /// Moves the list of level-`i` spares at `v` that starts at `first` up a level,
@@ -855,7 +980,7 @@ impl Graph {
         loop {
             let edge = &mut self.edges[at as usize - 1];
             let side = edge.side(v);
-            edge.level = i as u8 + 1;
+            edge.set_level(i + 1);
             if edge.next[side] == 0 {
                 edge.next[side] = rest;
                 break;
@@ -871,7 +996,7 @@ impl Graph {
 
     /// Turns level-`i` edge `e`, no longer in any list, into a tree edge.
     fn join(&mut self, e: u32, i: usize) {
-        self.edges[e as usize].kind = Kind::Tree;
+        self.edges[e as usize].set_kind(Kind::Tree);
         enlist(&mut self.rest, &mut self.edges, e);
         self.tell(true, e);
         let [a, b] = self.edges[e as usize].ends;
@@ -918,7 +1043,7 @@ impl Graph {
                 g.idle(e);
                 continue;
             }
-            g.edges[e as usize].kind = Kind::Spare;
+            g.edges[e as usize].set_kind(Kind::Spare);
             for v in ends {
                 let at = &mut end[v as usize];
                 around[*at as usize] = e;
@@ -948,7 +1073,7 @@ impl Graph {
                 let w = g.edges[e as usize].other(v);
                 if !seen[w as usize] {
                     seen[w as usize] = true;
-                    g.edges[e as usize].kind = Kind::Tree;
+                    g.edges[e as usize].set_kind(Kind::Tree);
                     walk.push(Tours::<Counts, Dense>::marked(arc(e, false)));
                     walk.push(w);
                     stack.push((w, e));
@@ -958,7 +1083,7 @@ impl Graph {
             g.base.tours.set_tag(root, name.0);
         }
         for e in 0..g.edges.len() as u32 {
-            match g.edges[e as usize].kind {
+            match g.edges[e as usize].kind() {
                 Kind::Spare => g.base.add_spare(&mut g.edges, e),
                 Kind::Tree => _ = enlist(&mut g.rest, &mut g.edges, e),
                 _ => {}
@@ -973,7 +1098,7 @@ impl Graph {
         for i in 0..=self.upper.len() {
             at!(self, i, l => trees += self.check_level(l, i));
         }
-        let present = self.edges.iter().filter(|e| e.kind == Kind::Tree).count();
+        let present = self.edges.iter().filter(|e| e.kind() == Kind::Tree).count();
         let held = (0..self.vertices).filter(|&v| self.base.tours.holds(v)).count();
         assert_eq!(held, self.alive);
         assert_eq!(present, self.alive - self.islands, "F_0 is not a spanning forest");
@@ -983,13 +1108,13 @@ impl Graph {
             let (mut e, mut prev) = (self.rest.get(v), 0);
             while e != 0 {
                 let edge = &self.edges[e as usize - 1];
-                assert!(matches!(edge.kind, Kind::Tree | Kind::Idle) && edge.ends.contains(&v));
+                assert!(matches!(edge.kind(), Kind::Tree | Kind::Idle) && edge.ends.contains(&v));
                 assert_eq!(edge.prev[edge.side(v)], prev);
                 (prev, listed) = (e, listed + 1);
                 e = edge.next[edge.side(v)];
             }
         }
-        let rest = self.edges.iter().filter(|e| matches!(e.kind, Kind::Tree | Kind::Idle));
+        let rest = self.edges.iter().filter(|e| matches!(e.kind(), Kind::Tree | Kind::Idle));
         assert_eq!(listed, 2 * rest.count(), "an edge is not listed at both ends");
     }
 
@@ -1006,7 +1131,7 @@ impl Graph {
             let mut prev = 0;
             while e != 0 {
                 let edge = &self.edges[e as usize - 1];
-                assert_eq!((edge.kind, edge.level as usize), (Kind::Spare, i));
+                assert_eq!((edge.kind(), edge.level()), (Kind::Spare, i));
                 assert_eq!(edge.prev[edge.side(v)], prev);
                 let w = edge.other(v);
                 assert_eq!(l.tours.root(v), l.tours.root(w), "ends apart in F_{i}");
@@ -1039,9 +1164,9 @@ impl Graph {
                 } else {
                     let e = (entry & !ARC) >> 1;
                     let edge = &self.edges[e as usize];
-                    assert!(edge.kind == Kind::Tree && edge.level as usize >= i);
+                    assert!(edge.kind() == Kind::Tree && edge.level() >= i);
                     assert!(edge.ends.contains(&here), "the walk jumps");
-                    assert_eq!(marked, edge.level as usize == i && entry & 1 == 0);
+                    assert_eq!(marked, edge.level() == i && entry & 1 == 0);
                     here = edge.other(here);
                     *used.entry(e).or_insert(0) += 1;
                 }
@@ -1050,8 +1175,64 @@ impl Graph {
             assert_eq!(used.len() + 1, l.tours.size(root) as usize, "not a tree");
             arcs += used.len();
         }
-        let expected = self.edges.iter().filter(|e| e.kind == Kind::Tree && e.level as usize >= i);
+        let expected = self.edges.iter().filter(|e| e.kind() == Kind::Tree && e.level() >= i);
         assert_eq!(arcs, expected.count(), "F_{i} misses an edge");
         arcs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_of_a_link_do_not_touch_each_other() {
+        assert_eq!(std::mem::size_of::<Edge>(), 32);
+        let mut edge = Edge::default();
+        edge.set_kind(Kind::Tree);
+        edge.set_level(31);
+        edge.set(GENERATION, 13, GENERATIONS - 1);
+        let rest = |e: &Edge| (e.kind(), e.level(), e.generation());
+        let full = (Kind::Tree, 31, GENERATIONS as u16 - 1);
+        assert_eq!((edge.deadline(), rest(&edge) == full), (0, true));
+        for (deadline, holds) in [(7, 7), (3, 7), (LAST, LAST), (LAST + 1, FOREVER), (9, FOREVER)] {
+            edge.renew(deadline);
+            assert_eq!((edge.deadline(), rest(&edge) == full), (holds, true));
+        }
+        assert_eq!(edge.renew(FOREVER), FOREVER);
+        edge.set_deadline(12);
+        assert_eq!((edge.deadline(), rest(&edge) == full), (12, true));
+        edge.set_level(0);
+        assert_eq!((edge.deadline(), edge.level(), edge.kind() == Kind::Tree), (12, 0, true));
+    }
+
+    /// A full search puts everything out of the way that the look before it saw,
+    /// not something else. So long looks stop, whether they find a way out or not.
+    #[test]
+    fn a_search_ends_the_looks_it_replaces() {
+        for ways in [1, 2] {
+            let mut g = Graph::new(1 << 20);
+            let half = 130;
+            (0..2 * half).for_each(|v| g.add_vertex(v));
+            let mut links = Vec::new();
+            for h in [0, half] {
+                links.extend((0..half).flat_map(|a| (0..a).map(move |b| [h + b, h + a])));
+            }
+            links.extend((0..ways).map(|w| [w * (half - 1), half + w * (half - 1)]));
+            for (e, &ends) in (0..).zip(&links) {
+                g.record(e, ends, FOREVER);
+                g.insert(e);
+            }
+            let mut owed = Vec::new();
+            for round in 0..200 {
+                let e = links.len() as u32 - 1 - round % ways;
+                g.remove(e);
+                g.record(e, links[e as usize], FOREVER);
+                g.insert(e);
+                owed.push(g.owed);
+            }
+            assert!(owed.iter().any(|&o| o > 0), "no look was long");
+            assert!(owed[40..].iter().all(|&o| o == owed[40]), "it goes on: {owed:?}");
+        }
     }
 }

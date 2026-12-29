@@ -39,8 +39,9 @@ mod shard;
 mod timers;
 mod tour;
 
-use engine::{Engine, FOREVER};
+use engine::Engine;
 pub use graph::{Change, IslandId};
+use graph::{FOREVER, LAST};
 use keys::Keys;
 use lineage::{Branch, Offer, Place};
 pub use log::Unsaved;
@@ -642,7 +643,9 @@ impl Archipelago {
     fn deadline(&self, lifetime: Duration) -> Result<u64, Error> {
         match u64::try_from(lifetime.as_millis()).unwrap_or(FOREVER) {
             0 => Err(Error::ZeroLifetime),
-            ms => Ok(self.time().saturating_add(ms)),
+            ms => {
+                Ok(Some(self.time().saturating_add(ms)).filter(|&t| t <= LAST).unwrap_or(FOREVER))
+            }
         }
     }
 
@@ -770,7 +773,7 @@ impl Archipelago {
     /// Moves time forward to `now`, counted from the database's creation, and
     /// drops the links that have expired. Moving backward does nothing.
     pub fn advance(&mut self, now: Duration) -> Vec<Change> {
-        let now = u64::try_from(now.as_millis()).unwrap_or(FOREVER - 1).min(FOREVER - 1);
+        let now = u64::try_from(now.as_millis()).unwrap_or(LAST).min(LAST);
         if now <= self.engine.clock() {
             return Vec::new();
         }
@@ -781,7 +784,7 @@ impl Archipelago {
     /// most `limit` links. Returns whether there is more to do. Until then, the
     /// links that are left can still be renewed.
     pub(crate) fn expire_some(&mut self, now: Duration, limit: usize) -> (Vec<Change>, bool) {
-        let ms = u64::try_from(now.as_millis()).unwrap_or(FOREVER - 1).min(FOREVER - 1);
+        let ms = u64::try_from(now.as_millis()).unwrap_or(LAST).min(LAST);
         self.ahead = ms.max(self.ahead);
         let Some(due) = self.engine.overdue(ms, limit.min(log::MAX_DROP)) else {
             return (self.advance(now), false);

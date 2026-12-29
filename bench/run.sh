@@ -42,6 +42,7 @@ stop_archipelago() {
 }
 
 "$bench" algorithms
+"$bench" repeat
 
 start_archipelago load
 "$bench" load

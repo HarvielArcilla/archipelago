@@ -5,15 +5,11 @@
 //! same order give the same islands, identifiers included. Recovery relies on
 //! that. Nothing here reads a real clock.
 
-use crate::graph::{Change, Counts, Edge, Graph, IslandId, Kind, COUNTERS};
+use crate::graph::{Change, Counts, Edge, Graph, IslandId, Kind, COUNTERS, FOREVER, LAST};
 use crate::index::Index;
 use crate::timers::{Timer, Timers};
 use crate::tour::IdMap;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering::Relaxed;
-
-/// A deadline that never comes.
-pub(crate) const FOREVER: u64 = u64::MAX;
 
 /// The answer to a search for a path.
 pub(crate) enum Path {
@@ -198,7 +194,7 @@ impl Engine {
                     self.graph.set_counts(v, counts);
                     self.magnitude = magnitude;
                 }
-                Undo::Deadline(l, deadline) => self.edge(l).deadline.store(deadline, Relaxed),
+                Undo::Deadline(l, deadline) => self.graph.edge_mut(l).set_deadline(deadline),
                 Undo::Hub(v, hub) => self.hubs[v as usize] = hub,
                 Undo::Indexed(l) => {
                     let edges = self.graph.edges();
@@ -274,7 +270,7 @@ impl Engine {
 
     /// The deadline of the link between `u` and `v`, if there is one.
     pub fn deadline(&self, u: u32, v: u32) -> Option<u64> {
-        self.find(sorted(u, v)).map(|l| self.edge(l).deadline.load(Relaxed))
+        self.find(sorted(u, v)).map(|l| self.edge(l).deadline())
     }
 
     /// Extends the link between `u` and `v`. A deadline never moves closer, so
@@ -283,7 +279,7 @@ impl Engine {
     /// Lean: renew_keeps_islands, renew_comm, renew_idem.
     pub fn renew(&self, u: u32, v: u32, deadline: u64) -> Option<bool> {
         let edge = self.edge(self.find(sorted(u, v))?);
-        Some(edge.deadline.fetch_max(deadline, Relaxed) < deadline)
+        Some(edge.renew(deadline) < deadline)
     }
 
     /// Adds `v`, which must be absent. The same operation has to give it a link
@@ -320,7 +316,7 @@ impl Engine {
     pub fn neighbors(&self, v: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.graph.edges_at(v).map(move |l| {
             let edge = self.edge(l);
-            (edge.other(v), edge.deadline.load(Relaxed))
+            (edge.other(v), edge.deadline())
         })
     }
 
@@ -340,7 +336,7 @@ impl Engine {
                     left = left.checked_sub(1)?;
                     let link = self.edge(l);
                     let y = link.other(x);
-                    if link.kind != Kind::Idle && seen.insert(y, ()).is_none() {
+                    if link.kind() != Kind::Idle && seen.insert(y, ()).is_none() {
                         found.push((y, step));
                     }
                 }
@@ -411,15 +407,16 @@ impl Engine {
         debug_assert!(deadline > self.clock);
         let ends = sorted(u, v);
         if let Some(l) = self.find(ends) {
-            let old = self.edge(l).deadline.fetch_max(deadline, Relaxed);
+            let old = self.edge(l).renew(deadline);
             self.note(|_| Undo::Deadline(l, old));
             return;
         }
         let l = self.free.pop().unwrap_or(self.graph.edges().len() as u32);
         self.graph.record(l, ends, deadline);
         self.index.insert(ends, l);
+        let deadline = self.edge(l).deadline();
         if deadline != FOREVER {
-            self.arm(Timer { link: l, generation: self.edge(l).generation }, deadline);
+            self.arm(Timer::new(l, self.edge(l).generation()), deadline);
         }
         ends.iter().for_each(|&x| self.degree[x as usize] += 1);
         self.note(|_| Undo::Indexed(l));
@@ -453,7 +450,7 @@ impl Engine {
         if self.hub_limit.is_none() {
             self.disconnect(dead, out);
         } else {
-            let idle = |l: &u32| self.edge(*l).kind == Kind::Idle;
+            let idle = |l: &u32| self.edge(*l).kind() == Kind::Idle;
             let (idle, active): (Vec<u32>, Vec<u32>) = dead.iter().partition(|l| idle(l));
             idle.into_iter().for_each(|l| self.drop_idle(l));
             self.disconnect(&active, out);
@@ -490,7 +487,7 @@ impl Engine {
     /// Makes `x` a hub: its links are remembered but connect nothing.
     fn retire(&mut self, x: u32, out: &mut Vec<Change>) {
         let mut active = self.active_around(x);
-        active.retain(|&m| self.edge(m).kind != Kind::Idle);
+        active.retain(|&m| self.edge(m).kind() != Kind::Idle);
         self.disconnect(&active, out);
         active.into_iter().for_each(|m| self.idle(m));
         self.set_hub(x, true);
@@ -518,7 +515,7 @@ impl Engine {
         let mut dead = Vec::new();
         for timer in rung.into_iter().flatten() {
             if self.is_due(timer, now) {
-                dead.extend(self.unindex(self.edge(timer.link).ends));
+                dead.extend(self.unindex(self.edge(timer.link()).ends));
             }
         }
         self.drop_links(&dead, out);
@@ -538,13 +535,13 @@ impl Engine {
     fn ring(&mut self, now: u64, limit: usize) -> bool {
         let (edges, rung) = (self.graph.edges(), &mut self.rung);
         self.timers.advance(now, limit, |timer| {
-            let edge = &edges[timer.link as usize];
-            if edge.kind == Kind::Absent || edge.generation != timer.generation {
+            let edge = &edges[timer.link() as usize];
+            if edge.kind() == Kind::Absent || edge.generation() != timer.generation {
                 return None;
             }
-            let deadline = edge.deadline.load(Relaxed);
+            let deadline = edge.deadline();
             if deadline <= now {
-                rung[(edge.kind == Kind::Tree) as usize].push(timer);
+                rung[(edge.kind() == Kind::Tree) as usize].push(timer);
             }
             Some(deadline).filter(|&d| d > now && d != FOREVER)
         })
@@ -553,11 +550,11 @@ impl Engine {
     /// Whether the link of a timer that has rung is still there and due. If it
     /// was renewed, sets its timer again.
     fn is_due(&mut self, timer: Timer, now: u64) -> bool {
-        let edge = self.edge(timer.link);
-        if edge.kind == Kind::Absent || edge.generation != timer.generation {
+        let edge = self.edge(timer.link());
+        if edge.kind() == Kind::Absent || edge.generation() != timer.generation {
             return false;
         }
-        let due = edge.deadline.load(Relaxed);
+        let due = edge.deadline();
         if due > now && due != FOREVER {
             self.arm(timer, due);
         }
@@ -578,7 +575,7 @@ impl Engine {
             while found.len() < limit && (kind == 0 || all_rung) {
                 let Some(timer) = self.rung[kind].pop() else { break };
                 if self.is_due(timer, now) {
-                    found.push(self.edge(timer.link).ends);
+                    found.push(self.edge(timer.link()).ends);
                 }
             }
         }
@@ -618,8 +615,8 @@ impl Engine {
 
     /// Every link and its deadline, in no particular order.
     pub fn all_links(&self) -> impl Iterator<Item = ([u32; 2], u64)> + '_ {
-        let live = self.graph.edges().iter().filter(|e| e.kind != Kind::Absent);
-        live.map(|e| (e.ends, e.deadline.load(Relaxed)))
+        let live = self.graph.edges().iter().filter(|e| e.kind() != Kind::Absent);
+        live.map(|e| (e.ends, e.deadline()))
     }
 
     pub fn hubs(&self) -> impl Iterator<Item = u32> + '_ {
@@ -642,8 +639,8 @@ impl Engine {
         e.index.reserve(image.links.len());
         e.timers = Timers::new(image.clock);
         for (l, &(ends, deadline)) in (0..).zip(&image.links) {
-            if deadline != FOREVER {
-                e.timers.set(Timer { link: l, generation: 0 }, deadline);
+            if deadline <= LAST {
+                e.timers.set(Timer::new(l, 0), deadline);
             }
             ends.iter().for_each(|&x| e.degree[x as usize] += 1);
             e.index.insert(ends, l);
@@ -658,12 +655,12 @@ impl Engine {
     /// Panics if any invariant is broken. Reads everything.
     pub fn check(&self) {
         self.graph.check();
-        let live = || (0..).zip(self.graph.edges()).filter(|e| e.1.kind != Kind::Absent);
+        let live = || (0..).zip(self.graph.edges()).filter(|e| e.1.kind() != Kind::Absent);
         for (l, edge) in live() {
-            assert!(edge.deadline.load(Relaxed) > self.clock, "a dead link is still here");
+            assert!(edge.deadline() > self.clock, "a dead link is still here");
             assert_eq!(self.find(edge.ends), Some(l));
             let idle = edge.ends.iter().any(|&v| self.is_hub(v));
-            assert_eq!(edge.kind == Kind::Idle, idle);
+            assert_eq!(edge.kind() == Kind::Idle, idle);
         }
         assert_eq!(live().count(), self.index.len());
         for (v, &degree) in (0..).zip(&self.degree) {
