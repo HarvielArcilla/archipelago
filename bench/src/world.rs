@@ -178,13 +178,13 @@ pub fn outage(homes: usize, checks: usize) -> World {
     let stations = 20;
     let mut start: Vec<(u32, u32, u64)> = Vec::new();
     let mut feeder = vec![0usize; homes];
-    for h in stations..homes {
+    for (h, own) in feeder.iter_mut().enumerate().take(homes).skip(stations) {
         // Mostly extends a recent line, which gives long feeders with branches.
         let f = h % stations;
         let n = h / stations;
         let back = 1 + if rng.chance(70.0) { 0 } else { rng.below(n.min(40)) };
         let up = (n - back.min(n)) * stations + f;
-        feeder[h] = f;
+        *own = f;
         start.push((up as u32, h as u32, FOREVER));
     }
     // A few loops within feeders.
