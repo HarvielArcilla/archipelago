@@ -5,10 +5,10 @@
 //! same order give the same islands, identifiers included. Recovery relies on
 //! that. Nothing here reads a real clock.
 
-use crate::graph::{Change, Counts, Edge, Graph, IslandId, Kind, COUNTERS, FOREVER, LAST};
+use crate::graph::{Change, Edge, Graph, IslandId, Kind, FOREVER, LAST};
 use crate::index::Index;
 use crate::timers::{Timer, Timers};
-use crate::tour::IdMap;
+use crate::tour::{Counts, IdMap, COUNTERS};
 use std::collections::HashMap;
 
 /// The answer to a search for a path.
@@ -96,9 +96,9 @@ pub(crate) struct Image {
 }
 
 impl Engine {
-    pub fn new(hub_limit: Option<u32>, glance: usize) -> Self {
+    pub fn new(hub_limit: Option<u32>) -> Self {
         Engine {
-            graph: Graph::new(glance),
+            graph: Graph::new(),
             free: Vec::new(),
             index: Index::new(),
             timers: Timers::new(0),
@@ -625,8 +625,8 @@ impl Engine {
 
     /// Rebuilds an engine at once, much faster than link by link.
     /// `alive` is how many vertices are in use.
-    pub fn from_image(image: &Image, alive: usize, hub_limit: Option<u32>, glance: usize) -> Self {
-        let mut e = Engine::new(hub_limit, glance);
+    pub fn from_image(image: &Image, alive: usize, hub_limit: Option<u32>) -> Self {
+        let mut e = Engine::new(hub_limit);
         e.clock = image.clock;
         for counts in &image.counts {
             (0..COUNTERS).for_each(|i| e.magnitude[i] += counts[i].unsigned_abs());
@@ -648,7 +648,7 @@ impl Engine {
         let connects = |ends: [u32; 2]| !ends.iter().any(|&v| e.is_hub(v));
         let links = image.links.iter().map(|&(ends, due)| (ends, due, connects(ends)));
         let (links, next_name) = (links.collect(), image.next_name);
-        e.graph = Graph::build(glance, alive, &image.counts, links, &image.names, next_name);
+        e.graph = Graph::build(alive, &image.counts, links, &image.names, next_name);
         e
     }
 
@@ -686,7 +686,7 @@ mod tests {
     /// end, not one for every time.
     #[test]
     fn old_timers_go_away() {
-        let mut e = Engine::new(None, 512);
+        let mut e = Engine::new(None);
         let mut out = Vec::new();
         for _ in 0..100 {
             e.add_vertex(0);
@@ -709,7 +709,7 @@ mod tests {
     /// that they stay dropped.
     #[test]
     fn numbers_are_used_again_after_a_transaction() {
-        let mut e = Engine::new(None, 512);
+        let mut e = Engine::new(None);
         let mut out = Vec::new();
         (0..3).for_each(|v| e.add_vertex(v));
         e.link(0, 1, 50, &mut out);

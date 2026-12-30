@@ -12,7 +12,7 @@
 //! has the same islands, identifiers and change numbers as its leader.
 
 use crate::lineage::{Offer, Place};
-use crate::server::{Shared, State, Sync};
+use crate::server::{stop, History, Shared, State, Sync};
 use crate::Archipelago;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -286,12 +286,8 @@ fn copy(
              data directory, with names that start with \"replaced\""
         );
     }
-    if let Err(e) = state.db.install(copy, keep) {
-        // What is on disk is whole, but memory no longer matches it.
-        eprintln!("cannot switch to the copy, stopping: {e}");
-        std::process::exit(1);
-    }
-    state.history = crate::server::History::after(&state.db);
+    state.db.install(copy, keep).unwrap_or_else(|e| stop("switch to the copy", e));
+    state.history = History::after(&state.db);
     shared.settle(state.db.position());
     Ok(true)
 }

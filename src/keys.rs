@@ -1,6 +1,7 @@
 //! Names of things. A new one gets the lowest number that is free, so that
 //! databases with the same history give out the same numbers.
 
+use crate::table::Table;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -11,16 +12,7 @@ const LEN_BITS: u32 = 11;
 /// The span of a number that is free.
 const FREE: u64 = u64::MAX;
 
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    hash: u32,
-    /// One more than the number, so that zero means empty.
-    id: u32,
-    span: u64,
-}
-
-/// A hash table whose keys lie end to end in one buffer: a lookup touches the
-/// table once and the key once.
+/// Keys lie end to end in one buffer, and a hash table finds them.
 pub(crate) struct Keys {
     bytes: Vec<u8>,
     /// Where each key is: start and length, packed.
@@ -31,7 +23,7 @@ pub(crate) struct Keys {
     /// Where keys used to be, by length in words. Keys take whole words, so that
     /// a new key can often take the place of an old one.
     holes: Vec<Vec<u64>>,
-    table: Vec<Slot>,
+    table: Table,
     seeds: [u64; 2],
 }
 
@@ -54,12 +46,12 @@ impl Keys {
             free: BinaryHeap::new(),
             freed: Vec::new(),
             holes: vec![Vec::new(); MAX_KEY / 8 + 1],
-            table: vec![Slot::default(); 16],
+            table: Table::new(),
             seeds: [seed(0), seed(1)],
         }
     }
 
-    fn hash(&self, key: &[u8]) -> u64 {
+    fn hash(&self, key: &[u8]) -> u32 {
         let word = |b: &[u8]| {
             let mut w = [0; 8];
             w[..b.len()].copy_from_slice(b);
@@ -71,7 +63,7 @@ impl Keys {
             h = mix(h ^ u64::from_le_bytes(*c), self.seeds[1]).wrapping_add(self.seeds[0]);
         }
         h = mix(h ^ word(tail), self.seeds[1] ^ 0x9E37_79B9_7F4A_7C15);
-        h ^ h >> 32
+        (h >> 32) as u32
     }
 
     fn at(&self, span: u64) -> &[u8] {
@@ -79,22 +71,9 @@ impl Keys {
         &self.bytes[start..start + (span & ((1 << LEN_BITS) - 1)) as usize]
     }
 
-    /// The slot with this key, or the empty one where it belongs.
-    fn find(&self, key: &[u8], hash: u64) -> usize {
-        let mask = self.table.len() - 1;
-        let mut i = hash as usize & mask;
-        loop {
-            let s = &self.table[i];
-            if s.id == 0 || (s.hash == (hash >> 32) as u32 && self.at(s.span) == key) {
-                return i;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-
     pub fn get(&self, key: &str) -> Option<u32> {
-        let i = self.find(key.as_bytes(), self.hash(key.as_bytes()));
-        self.table[i].id.checked_sub(1)
+        let key = key.as_bytes();
+        self.table.get(self.hash(key), |id| self.at(self.spans[id as usize]) == key)
     }
 
     /// The numbers that the next two new keys will get.
@@ -120,9 +99,6 @@ impl Keys {
 
     fn put(&mut self, id: u32, key: &str) {
         debug_assert!(key.len() <= MAX_KEY);
-        if (self.len() + 1) * 8 > self.table.len() * 5 {
-            self.rebuild(self.table.len() * 2);
-        }
         let words = key.len().div_ceil(8);
         let start = self.holes[words].pop().unwrap_or_else(|| {
             let end = self.bytes.len();
@@ -136,10 +112,7 @@ impl Keys {
         } else {
             self.spans[id as usize] = span;
         }
-        let hash = self.hash(key.as_bytes());
-        let i = self.find(key.as_bytes(), hash);
-        debug_assert_eq!(self.table[i].id, 0);
-        self.table[i] = Slot { hash: (hash >> 32) as u32, id: id + 1, span };
+        self.table.insert(self.hash(key.as_bytes()), id);
     }
 
     /// Adds the next number up, with a key or free. For restoring a table.
@@ -157,25 +130,7 @@ impl Keys {
     /// Frees a number and its key.
     pub fn remove(&mut self, id: u32) {
         let span = std::mem::replace(&mut self.spans[id as usize], FREE);
-        let mask = self.table.len() - 1;
-        let mut hole = self.hash(self.at(span)) as usize & mask;
-        while self.table[hole].id != id + 1 {
-            hole = (hole + 1) & mask;
-        }
-        // Close the gap: move back every later key that may stand there.
-        let mut i = hole;
-        loop {
-            i = (i + 1) & mask;
-            if self.table[i].id == 0 {
-                break;
-            }
-            let home = self.hash(self.at(self.table[i].span)) as usize & mask;
-            if (i.wrapping_sub(home) & mask) >= (i.wrapping_sub(hole) & mask) {
-                self.table[hole] = self.table[i];
-                hole = i;
-            }
-        }
-        self.table[hole] = Slot::default();
+        self.table.remove(self.hash(self.at(span)), |other| other == id);
         let len = (span & ((1 << LEN_BITS) - 1)) as usize;
         self.holes[len.div_ceil(8)].push(span >> LEN_BITS);
         self.free.push(Reverse(id));
@@ -189,26 +144,10 @@ impl Keys {
         self.freed.get(id as usize).copied().unwrap_or(0)
     }
 
-    fn rebuild(&mut self, size: usize) {
-        let mut table = vec![Slot::default(); size];
-        for (id, &span) in self.spans.iter().enumerate().filter(|s| *s.1 != FREE) {
-            let hash = self.hash(self.at(span));
-            let mut i = hash as usize & (size - 1);
-            while table[i].id != 0 {
-                i = (i + 1) & (size - 1);
-            }
-            table[i] = Slot { hash: (hash >> 32) as u32, id: id as u32 + 1, span };
-        }
-        self.table = table;
-    }
-
     /// Makes room for `n` keys at once.
     pub fn reserve(&mut self, n: usize) {
         self.spans.reserve(n);
-        let size = ((self.len() + n) * 8 / 5 + 1).next_power_of_two();
-        if size > self.table.len() {
-            self.rebuild(size);
-        }
+        self.table.reserve(n);
     }
 
     pub fn name(&self, id: u32) -> &str {

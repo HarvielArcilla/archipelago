@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Work in progress.** Archipelago is under active development and is not ready for
-> production use. Version 0.10.0 has no authentication, encryption or automatic failover, and
+> production use. Version 0.11.0 has no authentication, encryption or automatic failover, and
 > no known deployments. File formats and interfaces may change between minor versions. See
 > [Limitations](#limitations).
 
@@ -341,6 +341,7 @@ with a reference are cited, not proved there.
 
 | Part | Status |
 |---|---|
+| Whether a deleted link has a replacement | **O(log n), without a scan,** if at most one is left (`nothing_leaves`, `only_one_leaves`). Otherwise non-tree links are scanned, and the island is known not to have split |
 | When a full search replaces repeated scans | **Optimal.** Costs at most twice the cheapest choice in hindsight, plus one scan (`break_even`). No deterministic rule has a factor below two, and any other threshold has a larger one (`break_even_is_optimal`) |
 | What a shard reports to the coordinator | **Optimal.** A spanning forest is the smallest set of links with the same islands (`forest_is_smallest`) |
 | Height of the trees | **Optimal up to a constant.** A tree with these block sizes and height h holds at most 64 · 32ʰ entries (`no_tree_is_lower`). Blocks that are only a quarter full increase the height by a factor of at most about 5/3 (`trees_are_shallow`) |
@@ -349,8 +350,7 @@ with a reference are cited, not proved there.
 | Memory | **Not optimal.** b bits distinguish at most 2ᵇ states (`bits_needed`), which for sparse graphs amounts to a few bytes per link. Archipelago uses about 96 bytes per expiring link, most of them for list and table entries that provide constant-time access |
 
 Optimality of the search rule refers to the case that the same scan recurs. It requires that a
-search removes from later scans exactly what the preceding scan examined. Version 0.9 did not
-ensure this if the scan had found a replacement; version 0.10 does.
+search removes from later scans exactly what the preceding scan examined.
 
 ### Structures
 
@@ -359,9 +359,16 @@ ensure this if the scan had found a replacement; version 0.10 does.
   searched for a replacement, and links examined without success move up one level, which
   pays for the search [1].
 - **Trees.** Each spanning tree is stored as an Euler tour [2] in a B-tree [3] with up to 64
-  entries per leaf and 32 children per inner block. Every block stores the node count and
-  counter totals below it.
-- **Replacement search.** A scan of non-tree links that modifies nothing precedes the full
+  entries per leaf and 32 children per inner block. Every block stores the node count, the
+  counter totals and the word (see below) of the nodes below it.
+- **Words.** Each link has a word of 64 bits, a keyed permutation of its number under a random key. A
+  block stores the exclusive or of the words of all non-tree links at its nodes. Links with both ends
+  below the block cancel out, so the word of a tree combines exactly the links that leave it
+  (`inner_links_cancel`), as in the cut-set structure of [13]. After a cut, a zero word means that no
+  replacement exists. If the word is that of a single link, this link is the replacement. Any
+  other word proves that several exist. An update stops at the first block that holds both ends of the link
+  (`update_stops`).
+- **Replacement search.** Needed only if several replacements exist. A scan of non-tree links that modifies nothing precedes the full
   search, a variant of the sampling heuristic in [4]. Scans beyond a constant size consume
   credit accumulated by earlier updates, which preserves the amortized bound. A full search
   replaces a long scan once the accumulated cost of long scans equals the price of the search.
@@ -413,7 +420,7 @@ existing links take the lock in shared mode; all other writes take it exclusivel
 
 ## Verification
 
-**Proofs.** [`proofs/Archipelago.lean`](proofs/Archipelago.lean) contains 77 theorems in
+**Proofs.** [`proofs/Archipelago.lean`](proofs/Archipelago.lean) contains 87 theorems in
 Lean 4, without `sorry` and without axioms beyond the standard three. They establish the
 correctness of the individual algorithmic steps on a mathematical model. They do **not**
 verify the Rust implementation, nor the overall O(log² n) bound.
@@ -428,6 +435,7 @@ verify the Rust implementation, nor the overall O(log² n) bound.
 | Block totals and tree height | `total_is_of_walk`, `total_of_rest`, `halve_flatten`, `full_is_large`, `trees_are_shallow` |
 | Search credit is never exceeded | `never_overdrawn` |
 | Full searches cost no more than the scans before them | `searches_are_paid_for`, `looks_come_to_an_end` |
+| Words of trees | `inner_links_cancel`, `nothing_leaves`, `only_one_leaves`, `update_stops`, `chance_is_one_word`, `shift_undone`, `factors_undone` |
 | Optimality and lower bounds | `break_even`, `break_even_is_optimal`, `forest_is_smallest`, `links_leave_apart`, `forest_leaves_few`, `no_tree_is_lower`, `bits_needed` |
 | A renewal of a packed record changes only the deadline | `packed_order` |
 | A tree can be copied to the next level as a whole | `raised_tree_is_whole` |
@@ -467,10 +475,10 @@ each system and all results.
 
 | Operation | Archipelago | PostgreSQL, labels | Redis | FalkorDB | PostgreSQL, recursive |
 |---|---|---|---|---|---|
-| Island query, 50,000 nodes | **0.030 ms** | 0.050 ms | 140 ms | 16.1 ms | 245 ms |
-| Island query, 10,000 nodes | **0.031 ms** | 0.066 ms | 23.9 ms | 21.3 ms | 37.4 ms |
-| Island query, at most 725 nodes | **0.030 ms** | 0.051 ms | 0.50 ms | 11.2 ms | 0.57 ms |
-| First correct answer after 25% of 158,802 links expire | **12 ms** | 10.7 s | 96 ms | 65.6 s | 150 ms |
+| Island query, 50,000 nodes | **0.033 ms** | 0.057 ms | 177 ms | 21.8 ms | 260 ms |
+| Island query, 10,000 nodes | **0.034 ms** | 0.090 ms | 29.6 ms | 28.2 ms | 46.7 ms |
+| Island query, at most 725 nodes | **0.032 ms** | 0.057 ms | 0.61 ms | 11.0 ms | 0.68 ms |
+| First correct answer after 25% of 158,802 links expire | **17 ms** | 14.6 s | 114 ms | 84.3 s | 180 ms |
 
 "PostgreSQL, labels" stores a component label per node and relabels the smaller part on a
 split. It is the relevant alternative; the other three traverse the component on each query.
@@ -482,9 +490,9 @@ and its island is queried immediately. Requests per second, one client:
 
 | Archipelago | PostgreSQL, labels | Redis | PostgreSQL, recursive | FalkorDB |
 |---|---|---|---|---|
-| **29,236** | 4,884 | 152 | 120 | 105 |
+| **26,111** | 4,151 | 135 | 122 | 97 |
 
-The slower systems were stopped after 20 s and completed 1.4 to 65% of the sequence. The simulation
+The slower systems were stopped after 20 s and completed 1.3 to 55% of the sequence. The simulation
 includes the failure of a shared switch, which joins up to 68,843 nodes into one island. Most
 queries concern this island, which favors Archipelago.
 
@@ -492,45 +500,52 @@ queries concern this island, which favors Archipelago.
 
 | Method | Round trips per link | Links per second | Islands above the limit |
 |---|---|---|---|
-| Query both islands, then link | 2.4 | 75,244 | 2 |
-| `LINK ... IF size <= 200` | 1.0 | **260,525** | **0** |
+| Query both islands, then link | 2.4 | 65,506 | 1 |
+| `LINK ... IF size <= 200` | 1.0 | **170,197** | **0** |
 
 **Neighborhood workloads.** 50,000 nodes and 500,000 links that do not expire:
 
 | Operation | Archipelago | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Nodes at distance 2 | **0.160 ms** | 0.212 ms | 0.508 ms | 0.184 ms |
-| Shortest path | **0.138 ms** | not supported | 0.635 ms | not measured |
-| Link lookup | **0.030 ms** | 0.034 ms | 0.160 ms | 0.048 ms |
-| List 20 neighbors | 0.043 ms | **0.039 ms** | 0.130 ms | 0.055 ms |
-| Durable link insertion | 0.158 ms | 0.161 ms | not measured | **0.112 ms** |
-| Bulk load | 0.6 s | 1.7 s | 6.2 s | **0.5 s** |
-| Memory | 39 MB | **16 MB** | 224 MB | 59 MB on disk |
+| Nodes at distance 2 | **0.218 ms** | 0.284 ms | 0.664 ms | 0.276 ms |
+| Shortest path | **0.154 ms** | not supported | 0.815 ms | not measured |
+| Link lookup | **0.034 ms** | 0.039 ms | 0.188 ms | 0.054 ms |
+| List 20 neighbors | 0.047 ms | **0.044 ms** | 0.153 ms | 0.061 ms |
+| Durable link insertion | **0.160 ms** | 0.172 ms | not measured | 0.181 ms |
+| Bulk load | 1.1 s | 2.7 s | 7.1 s | **0.6 s** |
+| Memory | 36 MB | **16 MB** | 168 MB | 59 MB on disk |
 
 **Memory with expiring links.** Resident memory for 250,000 nodes and 997,002 links:
 
 | Redis | Archipelago | FalkorDB | PostgreSQL, labels |
 |---|---|---|---|
-| **78 MB** | 95 MB | 203 MB | 211 MB on disk |
+| **78 MB** | 96 MB | 206 MB | 211 MB on disk |
 
 Redis and FalkorDB store the links without component state, and FalkorDB without deadlines.
-Archipelago used 386 MB for 1,000,000 nodes and 3,994,002 links.
+Archipelago used 371 MB for 1,000,000 nodes and 3,994,002 links.
 
 **In-process use.** As a library, Archipelago is slower than an array of integer labels when
-islands are small (2.9 against 3.9 million calls per second in the fraud workload), about equal in
-the fleet workload, and faster when large islands split often (2.8 against 0.9 million in the
-outage workload).
+islands are small (2.4 against 3.2 million calls per second in the fraud workload) or rarely change (3.7 against 5.1
+million in the fleet workload), and faster when large islands split often (2.0 against 0.6 million in
+the outage workload).
 
 **Throughput** with 8 clients and pipelines of 16 requests, clients on the same two cores:
-956,000 to 1,418,000 requests per second, depending on the workload.
+722,000 to 1,051,000 requests per second, depending on the workload.
 
-**Repeated failure.** One of two links between dense halves of 48,400 nodes and 383,000 links each
-fails 400 times. All failures together take 0.14 s, the slowest 41 ms, the median 0.003 ms.
-Version 0.9, measured directly after, took 1.6 s, with a median of 6.8 ms.
+**Repeated failure.** Two dense halves of 48,400 nodes and 383,000 links each are joined by a few links,
+which fail in turn, 400 times in total:
+
+| Links between the halves | Median | Slowest |
+|---|---|---|
+| 1 or 2 | 0.003 ms | below 0.05 ms |
+| 3 | 0.004 ms | 42 ms |
+| 5 | 0.003 ms | 43 ms |
+
+With 3 or more, a few of the deletions have to scan the links of one half. The server does not answer other
+requests during that time.
 
 **Tail latency.** When 202,499 of 807,302 links expired at once, the slowest concurrent query took
-between 4 and 9 ms in 8 runs. A single deletion can still take longer in dense components: 30 to
-41 ms in the test above, during which the server does not answer other requests.
+between 4 and 11 ms in 6 runs.
 
 ## Applications
 
@@ -560,6 +575,10 @@ per node or a union-find structure is simpler.
 ## Limitations
 
 - The complete state is held in memory.
+- An island can be reported as split although a link still joins its parts, if the words of all links that
+  leave a part cancel out by chance. For random words, the probability is 2⁻⁶⁴ per deletion
+  (`chance_is_one_word`). The words are pseudorandom under a secret key, which is assumed, not proved, to be
+  equivalent. All other answers are exact.
 - One leader processes all structural changes. Sharding distributes only renewals and changes
   that are resolved within a shard.
 - At most about 10⁹ nodes and 5·10⁸ links per server.
@@ -601,6 +620,8 @@ per node or a union-find structure is simpler.
 12. S.-E. Huang, D. Huang, T. Kopelowitz, S. Pettie, M. Thorup. Fully dynamic connectivity in
     O(log n (log log n)²) amortized expected time. *TheoretiCS* 2, 2023.
     [arXiv:1609.05867](https://arxiv.org/abs/1609.05867)
+13. B. M. Kapron, V. King, B. Mountjoy. Dynamic graph connectivity in polylogarithmic worst case time.
+    *SODA* 2013, 1131–1142.
 
 The use of terms and log matching in replication follows D. Ongaro, J. Ousterhout. In search
 of an understandable consensus algorithm. *USENIX ATC* 2014. Archipelago does not implement

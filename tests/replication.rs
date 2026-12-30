@@ -975,7 +975,7 @@ fn conditions_and_transactions_over_the_network() {
     let nothing = talk(&a1, &["MULTI", "UNLINK b c", "LINK x x", "EXEC"]);
     assert!(nothing[3].starts_with("-ERR command 2: cannot link"), "{nothing:?}");
     let nothing = talk(&a1, &["MULTI", "UNLINK b c", "MEMBERS b x", "EXEC"]);
-    assert!(nothing[3].starts_with("-ERR command 2: the limit"), "{nothing:?}");
+    assert!(nothing[3].starts_with("-ERR command 2: \"x\" is not"), "{nothing:?}");
     let nothing = talk(&a1, &["MULTI", "UNLINK b c", "COMPACT", "EXEC"]);
     assert!(nothing[2].starts_with("-ERR") && nothing[3].starts_with("-EXECABORT"));
     assert_eq!(talk(&a1, &["MULTI", "UNLINK b c", "DISCARD", "EXEC"])[2], "+OK");
@@ -1014,4 +1014,29 @@ fn conditions_and_transactions_over_the_network() {
     };
     assert_eq!(data(view(&a1)), data(before));
     drop(leader);
+}
+
+/// A change is confirmed before its client hears of it, whatever the client has
+/// sent along with it.
+#[test]
+fn nothing_is_answered_before_it_is_confirmed() {
+    let [(d1, a1), (d2, a2)] = places("before-confirmed");
+    let leader = Server::start(&d1, &a1, &["--manual-clock", "--confirm", "1"]);
+    let follower = Server::start(&d2, &a2, &["--follow", &a1, "--manual-clock"]);
+    level(&leader, &follower);
+    leader.ask("LINK a b");
+    let id = follower.process.id().to_string();
+    let signal =
+        |what: &str| assert!(Command::new("kill").args([what, &id]).status().unwrap().success());
+    signal("-STOP");
+    for (i, along) in ["PING", "COMPACT", "COORDINATOR x"].into_iter().enumerate() {
+        let mut client = Client::new(&a1).unwrap();
+        client.send(&format!("LINK c d{i}\r\n{along}\r\n")).unwrap();
+        assert!(client.answer().is_err(), "{along}: the follower cannot have it");
+    }
+    signal("-CONT");
+    drop((leader, follower));
+    for dir in [d1, d2] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

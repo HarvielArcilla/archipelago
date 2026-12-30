@@ -26,8 +26,8 @@ enum Call {
 
 const COUNTERS: [&str; 2] = ["flagged", "spend"];
 
-fn options(hub_limit: Option<u32>, glance: usize) -> Options {
-    Options { counters: COUNTERS.map(String::from).to_vec(), hub_limit, glance }
+fn options(hub_limit: Option<u32>) -> Options {
+    Options { counters: COUNTERS.map(String::from).to_vec(), hub_limit }
 }
 
 fn name(v: usize) -> String {
@@ -314,7 +314,6 @@ struct Shape {
     n: usize,
     links: usize,
     hub_limit: Option<u32>,
-    glance: usize,
 }
 
 fn random_call(rng: &mut Rng, model: &Model, s: &Shape) -> Call {
@@ -343,14 +342,14 @@ fn random_call(rng: &mut Rng, model: &Model, s: &Shape) -> Call {
 }
 
 const SHAPES: [Shape; 8] = [
-    Shape { n: 2, links: 1, hub_limit: None, glance: 64 },
-    Shape { n: 8, links: 8, hub_limit: Some(1), glance: 64 },
-    Shape { n: 16, links: 14, hub_limit: None, glance: 0 },
-    Shape { n: 40, links: 48, hub_limit: None, glance: 2 },
-    Shape { n: 40, links: 60, hub_limit: Some(6), glance: 1 },
-    Shape { n: 24, links: 150, hub_limit: None, glance: 0 },
-    Shape { n: 24, links: 100, hub_limit: Some(9), glance: 5 },
-    Shape { n: 60, links: 75, hub_limit: None, glance: 64 },
+    Shape { n: 2, links: 1, hub_limit: None },
+    Shape { n: 8, links: 8, hub_limit: Some(1) },
+    Shape { n: 16, links: 14, hub_limit: None },
+    Shape { n: 40, links: 48, hub_limit: None },
+    Shape { n: 40, links: 60, hub_limit: Some(6) },
+    Shape { n: 24, links: 150, hub_limit: None },
+    Shape { n: 24, links: 100, hub_limit: Some(9) },
+    Shape { n: 60, links: 75, hub_limit: None },
 ];
 
 #[test]
@@ -359,7 +358,7 @@ fn matches_model() {
     for seed in 0..40 {
         for (i, s) in SHAPES.iter().enumerate() {
             let mut rng = Rng(seed * 100 + i as u64);
-            let mut db = Archipelago::in_memory(options(s.hub_limit, s.glance)).unwrap();
+            let mut db = Archipelago::in_memory(options(s.hub_limit)).unwrap();
             let mut model = Model { hub_limit: s.hub_limit, ..Model::default() };
             let (mut seen, mut ever) = (Seen::new(), HashSet::new());
             for step in 0..300 {
@@ -426,7 +425,7 @@ fn recovers_a_prefix_after_a_crash() {
         let mut history: Vec<Call> = Vec::new();
         let mut model = Model { hub_limit: s.hub_limit, ..Model::default() };
         for round in 0..3 {
-            let mut db = Archipelago::open(&dir, options(s.hub_limit, s.glance)).unwrap();
+            let mut db = Archipelago::open(&dir, options(s.hub_limit)).unwrap();
             let mut synced = history.len();
             let mut safe_bytes = std::fs::metadata(newest(&dir, "log-")).unwrap().len();
             for _ in 0..rng.below(120) {
@@ -464,7 +463,7 @@ fn recovers_a_prefix_after_a_crash() {
                 std::fs::write(&path, &log).unwrap();
             }
 
-            let mut db = Archipelago::open(&dir, options(s.hub_limit, s.glance)).unwrap();
+            let mut db = Archipelago::open(&dir, options(s.hub_limit)).unwrap();
             db.check_all();
             let what = format!("seed {seed} round {round}");
             // Lost calls that cancel out leave several candidates; going on
@@ -479,7 +478,7 @@ fn recovers_a_prefix_after_a_crash() {
                     m.links.len() == db.link_count() && m.links.keys().all(|(a, b)| live(a, b))
                 };
                 if same {
-                    let mut twin = Archipelago::in_memory(options(s.hub_limit, s.glance)).unwrap();
+                    let mut twin = Archipelago::in_memory(options(s.hub_limit)).unwrap();
                     history[..k].iter().for_each(|&c| drop(make(&mut twin, c)));
                     if state(&db, s.n) == state(&twin, s.n) {
                         found.push((k, m, twin));
@@ -527,7 +526,7 @@ fn state(db: &Archipelago, n: usize) -> State {
 
 #[test]
 fn refuses_what_it_should() {
-    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let mut db = Archipelago::in_memory(options(None)).unwrap();
     let ms = Duration::from_millis;
     assert!(db.link("a", "a").is_err());
     assert!(db.link_for("a", "b", ms(0)).is_err());
@@ -546,7 +545,7 @@ fn refuses_what_it_should() {
 
 #[test]
 fn one_limit_covers_a_whole_island() {
-    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let mut db = Archipelago::in_memory(options(None)).unwrap();
     let ms = Duration::from_millis;
     assert!(db.add_if("a", "spend", 3, &[Condition::at_most("spend", 4)]).unwrap());
     assert!(db.add_if("b", "spend", 1, &[Condition::at_most("spend", 4)]).unwrap());
@@ -562,7 +561,7 @@ fn one_limit_covers_a_whole_island() {
 
 #[test]
 fn what_has_no_links_and_no_counts_is_forgotten() {
-    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let mut db = Archipelago::in_memory(options(None)).unwrap();
     db.add("a", "spend", 5).unwrap();
     db.add("a", "flagged", 1).unwrap();
     db.link("a", "b").unwrap();
@@ -578,7 +577,7 @@ fn what_has_no_links_and_no_counts_is_forgotten() {
 
 #[test]
 fn a_renewed_link_outlives_its_first_deadline() {
-    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let mut db = Archipelago::in_memory(options(None)).unwrap();
     let ms = Duration::from_millis;
     db.link_for("a", "b", ms(100)).unwrap();
     db.advance(ms(60));
@@ -593,11 +592,11 @@ fn a_renewed_link_outlives_its_first_deadline() {
 #[test]
 fn one_process_at_a_time_and_fixed_options() {
     let dir = fresh_dir("lock");
-    let db = Archipelago::open(&dir, options(None, 64)).unwrap();
-    assert!(Archipelago::open(&dir, options(None, 64)).is_err());
+    let db = Archipelago::open(&dir, options(None)).unwrap();
+    assert!(Archipelago::open(&dir, options(None)).is_err());
     drop(db);
-    assert!(Archipelago::open(&dir, options(Some(5), 64)).is_err());
-    assert!(Archipelago::open(&dir, options(None, 0)).is_ok());
+    assert!(Archipelago::open(&dir, options(Some(5))).is_err());
+    assert!(Archipelago::open(&dir, options(None)).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -607,7 +606,7 @@ fn one_process_at_a_time_and_fixed_options() {
 fn large_islands_match_a_search() {
     for (seed, n, links) in [(1, 600, 640), (2, 2500, 2600), (3, 900, 2500), (4, 3000, 2900)] {
         let mut rng = Rng(seed);
-        let mut db = Archipelago::in_memory(options(None, (seed as usize - 1) * 40)).unwrap();
+        let mut db = Archipelago::in_memory(options(None)).unwrap();
         let names: Vec<String> = (0..n).map(name).collect();
         names.iter().enumerate().for_each(|(v, k)| db.add(k, "spend", v as i64 % 7).unwrap());
         // Mostly near neighbors, which makes long, thin islands.
@@ -682,10 +681,9 @@ fn many_links_can_expire_at_once() {
         let mut rng = Rng(500 + seed);
         let side = [6, 16, 30][seed as usize % 3];
         let hub_limit = [None, Some(9), Some(30)][seed as usize / 3 % 3];
-        let glance = [0, 3, 512][seed as usize / 9 % 3];
         let dir = fresh_dir(&format!("expire-{seed}"));
-        let mut db = Archipelago::in_memory(options(hub_limit, glance)).unwrap();
-        let mut twin = Archipelago::open(&dir, options(hub_limit, glance)).unwrap();
+        let mut db = Archipelago::in_memory(options(hub_limit)).unwrap();
+        let mut twin = Archipelago::open(&dir, options(hub_limit)).unwrap();
         let mut model = Model { hub_limit, ..Model::default() };
         let mut clock = 0;
         for round in 0..6 {
@@ -731,7 +729,7 @@ fn many_links_can_expire_at_once() {
             }
             twin.compact().unwrap();
             drop(twin);
-            twin = Archipelago::open(&dir, options(hub_limit, glance)).unwrap();
+            twin = Archipelago::open(&dir, options(hub_limit)).unwrap();
             clock += 10;
             let call = Call::Advance(clock);
             let changes = make(&mut db, call);
@@ -769,7 +767,7 @@ fn a_large_database_reopens_as_it_was() {
     let dir = fresh_dir("reopen");
     let mut rng = Rng(77);
     let n = 5000;
-    let mut db = Archipelago::open(&dir, options(Some(12), 64)).unwrap();
+    let mut db = Archipelago::open(&dir, options(Some(12))).unwrap();
     for _ in 0..12_000 {
         let (a, b) = (rng.below(n), rng.below(n));
         if a != b && rng.below(3) > 0 {
@@ -781,7 +779,7 @@ fn a_large_database_reopens_as_it_was() {
     }
     db.compact().unwrap();
     drop(db);
-    let mut db = Archipelago::open(&dir, options(Some(12), 64)).unwrap();
+    let mut db = Archipelago::open(&dir, options(Some(12))).unwrap();
     db.check_all();
     // Replaying the log must give the same as the snapshot plus these calls.
     let calls: Vec<(usize, usize)> = (0..3000).map(|_| (rng.below(n), 1 + rng.below(3))).collect();
@@ -794,7 +792,7 @@ fn a_large_database_reopens_as_it_was() {
     db.check_all();
     let was: Vec<_> = (0..n).map(|v| db.island(&name(v)).map(|i| (i.id, i.size))).collect();
     drop(db);
-    let db = Archipelago::open(&dir, options(Some(12), 64)).unwrap();
+    let db = Archipelago::open(&dir, options(Some(12))).unwrap();
     db.check_all();
     assert!(!before.is_empty());
     assert_eq!(
@@ -808,7 +806,7 @@ fn a_large_database_reopens_as_it_was() {
 /// Renewals from many threads at once, next to each other and out of order.
 #[test]
 fn renewals_can_run_at_the_same_time() {
-    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let mut db = Archipelago::in_memory(options(None)).unwrap();
     let ms = Duration::from_millis;
     (0..100).for_each(|v| drop(db.link_for(&name(v), &name(v + 1), ms(10)).unwrap()));
     // What thread `t` does in step `i`.
@@ -835,7 +833,7 @@ fn renewals_can_run_at_the_same_time() {
 
 #[test]
 fn a_handle_finds_only_its_own_thing() {
-    let mut db = Archipelago::in_memory(options(None, 64)).unwrap();
+    let mut db = Archipelago::in_memory(options(None)).unwrap();
     let ms = Duration::from_millis;
     db.link_for("a", "b", ms(10)).unwrap();
     let (a, b) = (db.handle("a").unwrap(), db.handle("b").unwrap());
@@ -890,7 +888,7 @@ fn what_is_taken_back_leaves_no_trace() {
         for (i, s) in SHAPES.iter().enumerate() {
             let mut rng = Rng(9000 + seed * 100 + i as u64);
             let dir = fresh_dir("no-trace");
-            let options = options(s.hub_limit, s.glance);
+            let options = options(s.hub_limit);
             let mut db = Archipelago::open(&dir, options.clone()).unwrap();
             let mut twin = Archipelago::in_memory(options.clone()).unwrap();
             let mut model = Model { hub_limit: s.hub_limit, ..Model::default() };

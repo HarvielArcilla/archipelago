@@ -12,15 +12,14 @@
 //! Comments of the form "Lean: name" point at the theorem in `proofs/` that
 //! justifies a step.
 
-use crate::tour::{arc, Block, Dense, Sparse, Table, Total, Tours, ARC, MARK, SPARE, TREE_HERE};
+use crate::tour::{
+    arc, Block, Counts, Dense, Sparse, Sums, Table, Total, Tours, ARC, MARK, SPARE, TREE_HERE,
+};
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{hash_map::RandomState, BinaryHeap};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-/// How many counters every vertex has.
-pub(crate) const COUNTERS: usize = 4;
-pub(crate) type Counts = [i64; COUNTERS];
 
 /// Identifies an island. An identifier is never reused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -150,6 +149,35 @@ impl Edge {
     }
 }
 
+/// Gives every edge a word of 64 bits, no two the same and none zero, that nobody can
+/// predict who does not know the key. It is a permutation, so a word also tells its edge.
+struct Words(u64);
+
+impl Words {
+    fn new() -> Self {
+        // The standard library's source of random keys.
+        let key = RandomState::new().build_hasher().finish();
+        Words(key | 1 << 63) // So no edge is mapped to zero.
+    }
+
+    fn word(&self, e: u32) -> u64 {
+        let x = self.0 ^ e as u64;
+        let x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ x >> 31
+    }
+
+    /// The edge that has this word, if any.
+    fn edge(&self, word: u64) -> Option<u32> {
+        let x = word ^ word >> 31 ^ word >> 62;
+        let x = x.wrapping_mul(0x3196_42B2_D24D_8EC3);
+        let x = x ^ x >> 27 ^ x >> 54;
+        let x = x.wrapping_mul(0x96DE_1B17_3F11_9089);
+        let x = x ^ x >> 30 ^ x >> 60;
+        u32::try_from(x ^ self.0).ok()
+    }
+}
+
 /// Puts `e` first in the lists of its ends, and tells which were empty.
 fn enlist(first: &mut impl Table, edges: &mut [Edge], e: u32) -> [bool; 2] {
     let ends = edges[e as usize].ends;
@@ -187,7 +215,7 @@ fn delist(first: &mut impl Table, edges: &mut [Edge], e: u32) -> [bool; 2] {
 }
 
 /// `F_i` and the spare edges of level `i`.
-struct Level<T, P> {
+struct Level<T: Total, P> {
     tours: Tours<T, P>,
     /// The first spare edge at each vertex.
     spares: P,
@@ -196,6 +224,9 @@ struct Level<T, P> {
 /// Cutting one edge takes about as long as reading the walk of this many
 /// vertices. A tree that loses more edges than that is read whole.
 const READ_ALL: usize = if cfg!(tiny_blocks) { 4 } else { 32 };
+
+/// How many spares any removal may look at before the full search.
+const GLANCE: u64 = if cfg!(tiny_blocks) { 2 } else { 512 };
 
 /// Looks at more spares than this count as long.
 const LONG_LOOK: u64 = if cfg!(tiny_blocks) { 4 } else { 4096 };
@@ -213,6 +244,13 @@ const MOVE_SEEN: u64 = 5;
 /// A tree of up to this many vertices for each spare that was looked at is copied in
 /// one piece.
 const COPY_REACH: u64 = 8;
+
+/// Which spares have one end in a part.
+enum Leaving {
+    Nothing,
+    Only(u32),
+    Several,
+}
 
 enum Glance {
     Found(u32),
@@ -346,7 +384,7 @@ impl<P: Table> Level<(), P> {
 pub(crate) struct Graph {
     /// `F_0`. Its trees are the islands. Each root is tagged with the island's
     /// identifier.
-    base: Level<Counts, Dense>,
+    base: Level<Sums, Dense>,
     /// `F_1` and up.
     upper: Vec<Level<(), Sparse>>,
     /// One more than the highest vertex so far.
@@ -354,12 +392,13 @@ pub(crate) struct Graph {
     alive: usize,
     next_name: u64,
     edges: Vec<Edge>,
+    words: Words,
     /// The first edge at each vertex that is no spare.
     rest: Dense,
     islands: usize,
     /// The next tag for a part of a tree. See [`rejoin`](Self::rejoin).
     next_tag: u64,
-    /// Spares that any removal may look at, per level, before the full search.
+    /// [`GLANCE`], except in tests.
     glance: u64,
     /// Spares that removals may look at beyond that. Every update adds `glance`,
     /// so all such looks together cost no more than a constant number per
@@ -394,7 +433,7 @@ macro_rules! at {
 }
 
 impl Graph {
-    pub fn new(glance: usize) -> Self {
+    pub fn new() -> Self {
         Graph {
             base: Level::new(),
             upper: Vec::new(),
@@ -402,10 +441,11 @@ impl Graph {
             alive: 0,
             next_name: 1,
             edges: Vec::new(),
+            words: Words::new(),
             rest: Dense::default(),
             islands: 0,
             next_tag: 1 << 63,
-            glance: glance as u64,
+            glance: GLANCE,
             savings: 0,
             owed: 0,
             news: None,
@@ -462,7 +502,7 @@ impl Graph {
     }
 
     pub fn totals(&self, root: Block) -> Counts {
-        self.base.tours.total(root)
+        self.base.tours.total(root).counts
     }
 
     pub fn members(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
@@ -470,11 +510,11 @@ impl Graph {
     }
 
     pub fn counts(&self, v: u32) -> Counts {
-        self.base.tours.value(v)
+        self.base.tours.counts(v)
     }
 
     pub fn set_counts(&mut self, v: u32, counts: Counts) {
-        self.base.tours.set_value(v, counts);
+        self.base.tours.set_counts(v, counts);
     }
 
     /// The lowest vertex and the identifier of every island.
@@ -566,6 +606,7 @@ impl Graph {
         if ru == rv {
             self.edges[e as usize].set_kind(Kind::Spare);
             self.base.add_spare(&mut self.edges, e); // Lean: add_inside
+            self.toggle(e);
             return None;
         }
         // Ties go to the older identifier.
@@ -581,6 +622,32 @@ impl Graph {
         Some(Change::Merged { kept, absorbed })
     }
 
+    /// Notes that spare `e` comes or goes. Its level does not matter.
+    fn toggle(&mut self, e: u32) {
+        self.base.tours.toggle(self.edges[e as usize].ends, self.words.word(e));
+    }
+
+    /// What leaves the island of `v`, right after edges were cut.
+    ///
+    /// Something leaves for certain unless this says `Nothing`. If the words of what
+    /// leaves cancel out by chance, `Nothing` or `Only` is wrong, which has a chance of
+    /// about one in 2^64 per cut. Lean: nothing_leaves, only_one_leaves,
+    /// chance_is_one_word.
+    fn leaving(&self, v: u32) -> Leaving {
+        let root = self.root(v);
+        let word = self.base.tours.total(root).leaving;
+        if word == 0 {
+            return Leaving::Nothing;
+        }
+        let only = self.words.edge(word).filter(|&e| {
+            self.edges.get(e as usize).is_some_and(|edge| {
+                edge.kind() == Kind::Spare
+                    && edge.ends.iter().filter(|&&x| self.root(x) == root).count() == 1
+            })
+        });
+        only.map_or(Leaving::Several, Leaving::Only)
+    }
+
     fn tell(&mut self, added: bool, e: u32) {
         if let Some(news) = &mut self.news {
             news.push((added, self.edges[e as usize].ends));
@@ -594,6 +661,7 @@ impl Graph {
         self.savings = self.savings.saturating_add(self.glance);
         self.edges[e as usize].set_kind(Kind::Absent);
         if kind == Kind::Spare {
+            self.toggle(e);
             at!(mut self, level, l => l.remove_spare(&mut self.edges, e)); // Lean: remove_spare
             self.tidy(u, v, level);
             return None;
@@ -605,7 +673,17 @@ impl Graph {
         for i in 0..=level {
             at!(mut self, i, l => l.tours.cut(e));
         }
-        let mended = (0..=level).rev().any(|i| self.reconnect(u, v, i));
+        let mended = match self.leaving(self.base.smaller(u, v)) {
+            Leaving::Nothing => false,
+            Leaving::Only(e) => {
+                // Whatever its level, it is the only one, so also the highest.
+                let i = self.edges[e as usize].level();
+                at!(mut self, i, l => l.remove_spare(&mut self.edges, e));
+                self.join(e, i);
+                true
+            }
+            Leaving::Several => (0..=level).rev().any(|i| self.reconnect(u, v, i)),
+        };
         for i in 1..=level {
             self.tidy(u, v, i);
         }
@@ -652,6 +730,7 @@ impl Graph {
                 self.tell(false, e);
                 trees.push(e);
             } else {
+                self.toggle(e);
                 at!(mut self, level, l => l.remove_spare(&mut self.edges, e));
                 self.tidy(u, v, level);
             }
@@ -834,6 +913,16 @@ impl Graph {
     /// that moves nothing comes first, since the full search has to move the
     /// whole tree up a level even if a way out is close by.
     fn way_out(&mut self, end: u32, i: usize) -> Option<u32> {
+        if i == 0 {
+            match self.leaving(end) {
+                Leaving::Nothing => return None,
+                Leaving::Only(e) => {
+                    self.base.remove_spare(&mut self.edges, e);
+                    return Some(e);
+                }
+                Leaving::Several => {}
+            }
+        }
         let small = at!(self, i, l => l.tours.root(end));
         // A look that gets to the end costs far less than moving everything, so it
         // may use all there is. Lean: never_overdrawn.
@@ -996,6 +1085,7 @@ impl Graph {
 
     /// Turns level-`i` edge `e`, no longer in any list, into a tree edge.
     fn join(&mut self, e: u32, i: usize) {
+        self.toggle(e);
         self.edges[e as usize].set_kind(Kind::Tree);
         enlist(&mut self.rest, &mut self.edges, e);
         self.tell(true, e);
@@ -1013,21 +1103,20 @@ impl Graph {
     /// out islands. `names` are as from [`names`](Self::names), and `links` come
     /// with their deadlines and whether they connect anything.
     pub fn build(
-        glance: usize,
         alive: usize,
         counts: &[Counts],
         links: Vec<([u32; 2], u64, bool)>,
         names: &[(u32, IslandId)],
         next_name: u64,
     ) -> Self {
-        let mut g = Graph::new(glance);
+        let mut g = Graph::new();
         let n = counts.len();
         g.vertices = n as u32;
         g.alive = alive;
         g.next_name = next_name;
         g.islands = names.len();
         if counts.iter().any(|c| *c != Counts::default()) {
-            g.base.tours.preset_values(counts.to_vec());
+            g.base.tours.values().counts = counts.to_vec();
         }
         // The edges at each vertex, in one array.
         let mut end = vec![0u32; n + 1];
@@ -1050,6 +1139,7 @@ impl Graph {
                 *at += 1;
             }
         }
+        g.base.tours.values().leaving = vec![0; n];
         // One depth-first walk per island gives its tour. Lean: build_is_tour.
         let mut seen = vec![false; n];
         let mut walk: Vec<u32> = Vec::new();
@@ -1074,10 +1164,17 @@ impl Graph {
                 if !seen[w as usize] {
                     seen[w as usize] = true;
                     g.edges[e as usize].set_kind(Kind::Tree);
-                    walk.push(Tours::<Counts, Dense>::marked(arc(e, false)));
+                    walk.push(Tours::<Sums, Dense>::marked(arc(e, false)));
                     walk.push(w);
                     stack.push((w, e));
                 }
+            }
+            for &v in walk.iter().filter(|&s| s & ARC == 0) {
+                let (from, to) = (v.checked_sub(1).map_or(0, |u| end[u as usize]), end[v as usize]);
+                let around = &around[from as usize..to as usize];
+                let spares = around.iter().filter(|&&e| g.edges[e as usize].kind() == Kind::Spare);
+                let word = spares.fold(0, |word, &e| word ^ g.words.word(e));
+                g.base.tours.values().leaving[v as usize] = word;
             }
             let root = g.base.tours.build(&walk);
             g.base.tours.set_tag(root, name.0);
@@ -1103,6 +1200,13 @@ impl Graph {
         assert_eq!(held, self.alive);
         assert_eq!(present, self.alive - self.islands, "F_0 is not a spanning forest");
         assert!(trees >= present);
+        let mut leaving = vec![0; self.vertices as usize];
+        for (e, edge) in (0..).zip(&self.edges).filter(|e| e.1.kind() == Kind::Spare) {
+            edge.ends.iter().for_each(|&v| leaving[v as usize] ^= self.words.word(e));
+        }
+        for v in 0..self.vertices {
+            assert_eq!(self.base.tours.leaving(v), leaving[v as usize], "a wrong word");
+        }
         let mut listed = 0;
         for v in 0..self.vertices {
             let (mut e, mut prev) = (self.rest.get(v), 0);
@@ -1206,33 +1310,133 @@ mod tests {
         assert_eq!((edge.deadline(), edge.level(), edge.kind() == Kind::Tree), (12, 0, true));
     }
 
-    /// A full search puts everything out of the way that the look before it saw,
-    /// not something else. So long looks stop, whether they find a way out or not.
+    /// Words are different, tell their edges, and stand for nothing else.
     #[test]
-    fn a_search_ends_the_looks_it_replaces() {
-        for ways in [1, 2] {
-            let mut g = Graph::new(1 << 20);
-            let half = 130;
-            (0..2 * half).for_each(|v| g.add_vertex(v));
-            let mut links = Vec::new();
-            for h in [0, half] {
-                links.extend((0..half).flat_map(|a| (0..a).map(move |b| [h + b, h + a])));
+    fn a_word_tells_its_edge() {
+        for _ in 0..100 {
+            let words = Words::new();
+            let mut seen = std::collections::HashSet::from([0]);
+            for e in (0..200).chain(u32::MAX - 200..=u32::MAX) {
+                assert!(seen.insert(words.word(e)));
+                assert_eq!(words.edge(words.word(e)), Some(e));
+                assert_eq!(words.edge(words.word(e) ^ words.word(e / 2 + 1000)), None);
             }
-            links.extend((0..ways).map(|w| [w * (half - 1), half + w * (half - 1)]));
-            for (e, &ends) in (0..).zip(&links) {
-                g.record(e, ends, FOREVER);
+        }
+    }
+
+    /// Two dense halves with some links in between.
+    fn halves(half: u32, ways: u32) -> (Graph, Vec<[u32; 2]>) {
+        let mut g = Graph::new();
+        (0..2 * half).for_each(|v| g.add_vertex(v));
+        let mut links = Vec::new();
+        for h in [0, half] {
+            links.extend((0..half).flat_map(|a| (0..a).map(move |b| [h + b, h + a])));
+        }
+        links.extend((0..ways).map(|w| [half - 1 - w, 2 * half - 1 - w]));
+        for (e, &ends) in (0..).zip(&links) {
+            g.record(e, ends, FOREVER);
+            g.insert(e);
+        }
+        (g, links)
+    }
+
+    fn cut(g: &mut Graph, links: &[[u32; 2]], e: u32) -> Option<Change> {
+        let change = g.remove(e);
+        g.record(e, links[e as usize], FOREVER);
+        change
+    }
+
+    /// With at most one way left, no spare has to be looked at, however many there
+    /// are. Lean: nothing_leaves, only_one_leaves.
+    #[test]
+    fn the_last_two_ways_need_no_look() {
+        for ways in [1, 2] {
+            let (mut g, links) = halves(60, ways);
+            // Any look would use some of this up.
+            (g.glance, g.savings) = (0, 1 << 40);
+            for round in 0..50 {
+                let e = links.len() as u32 - 1 - round % ways;
+                assert_eq!(cut(&mut g, &links, e).is_some(), ways == 1);
                 g.insert(e);
             }
+            assert_eq!(g.savings, 1 << 40);
+            g.check();
+        }
+    }
+
+    /// A full search puts everything out of the way that the look before it saw,
+    /// not something else. So long looks stop.
+    #[test]
+    fn a_search_ends_the_looks_it_replaces() {
+        for ways in [3, 4] {
+            let (mut g, links) = halves(130, ways);
+            g.glance = 1 << 20;
             let mut owed = Vec::new();
             for round in 0..200 {
                 let e = links.len() as u32 - 1 - round % ways;
-                g.remove(e);
-                g.record(e, links[e as usize], FOREVER);
+                assert_eq!(cut(&mut g, &links, e), None);
                 g.insert(e);
                 owed.push(g.owed);
             }
             assert!(owed.iter().any(|&o| o > 0), "no look was long");
-            assert!(owed[40..].iter().all(|&o| o == owed[40]), "it goes on: {owed:?}");
+            assert!(owed[100..].iter().all(|&o| o == owed[100]), "it goes on: {owed:?}");
+        }
+    }
+
+    /// Whatever a removal may look at before it searches in full, the islands are
+    /// those that a search from scratch finds.
+    #[test]
+    fn any_glance_gives_the_same_islands() {
+        for seed in 0..60u64 {
+            let mut x = seed;
+            let mut random = |n: u32| {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (x >> 33) as u32 % n
+            };
+            let n = 2 + random(40);
+            let mut g = Graph::new();
+            g.glance = [0, 1, 5, 512][seed as usize % 4];
+            (0..n).for_each(|v| g.add_vertex(v));
+            let mut there: Vec<Option<[u32; 2]>> = vec![None; 3 * n as usize];
+            for (e, slot) in there.iter_mut().enumerate() {
+                let a = random(n - 1);
+                *slot = Some([a, a + 1 + random(n - 1 - a)]);
+                g.record(e as u32, slot.unwrap(), FOREVER);
+                g.insert(e as u32);
+            }
+            for step in 0..300 {
+                let mut some: Vec<u32> = (0..1 + random(8)).map(|_| random(3 * n)).collect();
+                some.sort_unstable();
+                some.dedup();
+                let (gone, new): (Vec<u32>, Vec<u32>) =
+                    some.iter().partition(|&&e| there[e as usize].is_some());
+                g.remove_all(&gone, &mut Vec::new());
+                gone.iter().for_each(|&e| there[e as usize] = None);
+                for e in new {
+                    let a = random(n - 1);
+                    let ends = [a, a + 1 + random(n - 1 - a)];
+                    there[e as usize] = Some(ends);
+                    g.record(e, ends, FOREVER);
+                    g.insert(e);
+                }
+                let mut lowest: Vec<u32> = (0..n).collect();
+                while there.iter().flatten().any(|&[a, b]| {
+                    let low = lowest[a as usize].min(lowest[b as usize]);
+                    [a, b].map(|v| std::mem::replace(&mut lowest[v as usize], low)) != [low; 2]
+                }) {}
+                for v in 0..n {
+                    let same = g.root(v) == g.root(lowest[v as usize]);
+                    assert!(same, "seed {seed} step {step}");
+                }
+                lowest.sort_unstable();
+                lowest.dedup();
+                assert_eq!(g.island_count(), lowest.len(), "seed {seed} step {step}");
+                if step % 20 == 0 {
+                    g.check();
+                }
+            }
         }
     }
 }

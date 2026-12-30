@@ -1341,6 +1341,123 @@ theorem packed_order {k rest : Nat} (s t : Nat) (small : rest < 2 ^ k) :
       Nat.zero_add]
   · rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt small]
 
+/-! ## What leaves a part
+
+Every spare has a word of 64 bits. Each block of a tree keeps the exclusive or of the
+words at its vertices, where a spare counts at both ends. -/
+
+abbrev Word := BitVec 64
+
+/-- A spare: its ends and its word. -/
+abbrev Worded (α : Type) := α × α × Word
+
+section Leaving
+variable {α : Type} [DecidableEq α]
+
+/-- The words combined over a list. -/
+def combine {β : Type} (f : β → Word) : List β → Word
+  | [] => 0
+  | b :: bs => f b ^^^ combine f bs
+
+/-- What a vertex keeps: the words of the spares at it. -/
+def wordAt (L : List (Worded α)) (x : α) : Word :=
+  combine (fun e => (if e.1 = x then e.2.2 else 0) ^^^ (if e.2.1 = x then e.2.2 else 0)) L
+
+/-- Whether exactly one end of `e` is in the part `R`. -/
+def leaves (R : List α) (e : Worded α) : Bool := decide (e.1 ∈ R) != decide (e.2.1 ∈ R)
+
+theorem combine_xor {β : Type} (f g : β → Word) : ∀ l : List β,
+    combine (fun b => f b ^^^ g b) l = combine f l ^^^ combine g l
+  | [] => by simp [combine]
+  | b :: bs => by simp only [combine, combine_xor f g bs]; ac_rfl
+
+theorem combine_append {β : Type} (f : β → Word) : ∀ l m : List β,
+    combine f (l ++ m) = combine f l ^^^ combine f m
+  | [], m => by simp [combine]
+  | b :: l, m => by simp only [List.cons_append, combine, combine_append f l m]; ac_rfl
+
+theorem combine_one (u : α) (w : Word) : ∀ {R : List α}, R.Nodup →
+    combine (fun x => if u = x then w else 0) R = if u ∈ R then w else 0
+  | [], _ => by simp [combine]
+  | x :: R, once => by
+    rw [List.nodup_cons] at once
+    simp only [combine, combine_one u w once.2, List.mem_cons]
+    by_cases h : u = x
+    · subst h; simp [once.1]
+    · simp [h]
+
+/-- The words of a part add up to the words of the spares that leave it. All others
+cancel out, wherever they are and whatever their words. -/
+theorem inner_links_cancel {R : List α} (once : R.Nodup) : ∀ L : List (Worded α),
+    combine (wordAt L) R = combine (·.2.2) (L.filter (leaves R))
+  | [] => by
+    have : ∀ R : List α, combine (wordAt []) R = 0 := by
+      intro R
+      induction R with
+      | nil => rfl
+      | cons x R ih => simp [combine, ih, wordAt]
+    simp [this, combine]
+  | (u, v, w) :: L => by
+    have step : wordAt ((u, v, w) :: L) = fun x =>
+        ((if u = x then w else 0) ^^^ (if v = x then w else 0)) ^^^ wordAt L x := rfl
+    rw [step, combine_xor, combine_xor, combine_one u w once, combine_one v w once,
+      inner_links_cancel once L]
+    by_cases hu : u ∈ R <;> by_cases hv : v ∈ R <;>
+      simp [hu, hv, leaves, combine]
+
+/-- So if nothing leaves, the word is zero. Any other word proves that something does,
+which means that the island has not split. -/
+theorem nothing_leaves {R : List α} (once : R.Nodup) {L : List (Worded α)}
+    (closed : ∀ e, e ∈ L → leaves R e = false) : combine (wordAt L) R = 0 := by
+  rw [inner_links_cancel once, List.filter_eq_nil_iff.2 (by simpa using closed)]
+  rfl
+
+/-- And if one leaves, the word is its own, which tells which one it is. -/
+theorem only_one_leaves {R : List α} (once : R.Nodup) {L : List (Worded α)} {e : Worded α}
+    (only : L.filter (leaves R) = [e]) : combine (wordAt L) R = e.2.2 := by
+  rw [inner_links_cancel once, only]
+  simp [combine]
+
+/-- If something leaves, then whatever the words of the others are, exactly one of the
+2 ^ 64 words that `e` might have makes the total a given `t`, such as zero. So a wrong
+"nothing leaves" has a chance of 1 in 2 ^ 64 if the words are random, for any links. -/
+theorem chance_is_one_word (others : List Word) (t : Word) :
+    ∃ w, w ^^^ combine id others = t ∧ ∀ w', w' ^^^ combine id others = t → w' = w := by
+  refine ⟨t ^^^ combine id others, ?_, fun w' h => ?_⟩
+  · rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+  · rw [← h, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+
+/-- A spare that comes or goes changes nothing in a block that holds both of its ends.
+So an update can stop at the first block that does. -/
+theorem update_stops {R : List α} (once : R.Nodup) {u v : α} (w : Word) (hu : u ∈ R)
+    (hv : v ∈ R) (L : List (Worded α)) :
+    combine (wordAt ((u, v, w) :: L)) R = combine (wordAt L) R := by
+  rw [inner_links_cancel once, inner_links_cancel once]
+  simp [leaves, hu, hv]
+
+end Leaving
+
+/-- The words are a keyed permutation: each step can be undone, so no two edges have the
+same word, and a word tells its edge. -/
+theorem shift_undone (x : Word) :
+    (x ^^^ x >>> 30) ^^^ (x ^^^ x >>> 30) >>> 30 ^^^ (x ^^^ x >>> 30) >>> 60 = x ∧
+    (x ^^^ x >>> 27) ^^^ (x ^^^ x >>> 27) >>> 27 ^^^ (x ^^^ x >>> 27) >>> 54 = x ∧
+    (x ^^^ x >>> 31) ^^^ (x ^^^ x >>> 31) >>> 31 ^^^ (x ^^^ x >>> 31) >>> 62 = x := by
+  refine ⟨?_, ?_, ?_⟩ <;>
+  · apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_ushiftRight]
+    have far : ∀ j, 64 ≤ j → x.getLsbD j = false := fun j h => BitVec.getLsbD_of_ge x j h
+    simp only [← Nat.add_assoc]
+    grind
+
+theorem factors_undone (x : Word) :
+    x * 0xBF58476D1CE4E5B9 * 0x96DE1B173F119089 = x ∧
+    x * 0x94D049BB133111EB * 0x319642B2D24D8EC3 = x := by
+  constructor <;> rw [BitVec.mul_assoc]
+  · exact (congrArg (x * ·) (by decide)).trans (BitVec.mul_one x)
+  · exact (congrArg (x * ·) (by decide)).trans (BitVec.mul_one x)
+
 end Archipelago
 
 #print axioms Archipelago.add_across
@@ -1365,3 +1482,9 @@ end Archipelago
 #print axioms Archipelago.no_tree_is_lower
 #print axioms Archipelago.bits_needed
 #print axioms Archipelago.packed_order
+#print axioms Archipelago.nothing_leaves
+#print axioms Archipelago.only_one_leaves
+#print axioms Archipelago.chance_is_one_word
+#print axioms Archipelago.update_stops
+#print axioms Archipelago.shift_undone
+#print axioms Archipelago.factors_undone

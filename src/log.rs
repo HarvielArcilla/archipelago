@@ -11,9 +11,10 @@
 //! A follower's log holds the same bytes as its leader's.
 
 use crate::engine::{Engine, Image};
-use crate::graph::{IslandId, COUNTERS};
+use crate::graph::IslandId;
 use crate::keys::{Keys, MAX_KEY};
 use crate::lineage::Branch;
+use crate::tour::COUNTERS;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

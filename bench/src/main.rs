@@ -105,7 +105,7 @@ fn scaling() {
         let (w, half) = halves(n);
         let mut row = Vec::new();
         let stores: [Box<dyn Store>; 2] =
-            [Box::new(InProcess::new("", 512)), Box::new(LabelStore::new(true))];
+            [Box::new(InProcess::new("")), Box::new(LabelStore::new(true))];
         for mut s in stores {
             s.load(&w);
             let (t, mut flaps) = (Instant::now(), 0);
@@ -628,22 +628,35 @@ fn worlds() -> [World; 3] {
 /// other links of a half have to be ruled out, or the detour found among them.
 fn repeat() {
     println!("\n### The same link fails 400 times\n");
-    println!("Two dense halves with one or two links in between. In process. In ms.\n");
+    println!("Two dense halves with one to five links in between. In process. In ms.\n");
     println!("| nodes | links | links between | all cuts | median | slowest |");
     println!("|---|---|---|---|---|---|");
-    for (side, reach, between) in [(220, 2, 1), (220, 2, 2), (60, 5, 1), (60, 5, 2)] {
+    for (side, reach, between) in [
+        (220, 2, 1),
+        (220, 2, 2),
+        (220, 2, 3),
+        (220, 2, 5),
+        (60, 5, 1),
+        (60, 5, 2),
+        (60, 5, 3),
+        (60, 5, 5),
+    ] {
         let mut db = archipelago::Archipelago::in_memory(Default::default()).unwrap();
         let key = |h: usize, x: usize, y: usize| format!("{h}:{x}:{y}");
         let mut links = between;
-        for (h, x, y) in (0..2 * side * side).map(|i| (i / side / side, i / side % side, i % side)) {
-            for (dx, dy) in (1..(reach + 1) * (reach + 1)).map(|i| (i / (reach + 1), i % (reach + 1))) {
+        for (h, x, y) in (0..2 * side * side).map(|i| (i / side / side, i / side % side, i % side))
+        {
+            for (dx, dy) in
+                (1..(reach + 1) * (reach + 1)).map(|i| (i / (reach + 1), i % (reach + 1)))
+            {
                 if x + dx < side && y + dy < side {
                     db.link(&key(h, x, y), &key(h, x + dx, y + dy)).unwrap();
                     links += 1;
                 }
             }
         }
-        let ends = [side / 2, side - 1].map(|at| [0, 1].map(|h| key(h, at, at)));
+        let ends = [side / 2, side - 1, 0, side / 4, 3 * side / 4]
+            .map(|at| [0, 1].map(|h| key(h, at, at)));
         for [a, b] in &ends[..between] {
             db.link(a, b).unwrap();
         }
@@ -653,7 +666,7 @@ fn repeat() {
             let t = Instant::now();
             db.unlink(a, b);
             times.0.push(t.elapsed().as_nanos() as u64);
-            assert_eq!(db.connected(a, b), between == 2);
+            assert_eq!(db.connected(a, b), between > 1);
             db.link(a, b).unwrap();
         }
         println!(
@@ -721,9 +734,8 @@ fn main() {
                 table(
                     w,
                     vec![
-                        Box::new(InProcess::new("Archipelago, in process", 512)),
+                        Box::new(InProcess::new("Archipelago, in process")),
                         Box::new(InProcess::with_handles()),
-                        Box::new(InProcess::new("... without the short look", 0)),
                         Box::new(LabelStore::new(true)),
                         Box::new(LabelStore::new(false)),
                     ],

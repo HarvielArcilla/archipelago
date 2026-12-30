@@ -27,15 +27,18 @@
 //! Links have no direction. Time is whatever [`Archipelago::advance`] says it
 //! is, which keeps the database deterministic; the server advances it.
 
+mod commands;
 mod engine;
 mod graph;
 mod index;
 mod keys;
 mod lineage;
 mod log;
+mod protocol;
 mod replica;
 pub mod server;
 mod shard;
+mod table;
 mod timers;
 mod tour;
 
@@ -50,13 +53,13 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The most counters a database can have.
-pub const MAX_COUNTERS: usize = graph::COUNTERS;
+pub const MAX_COUNTERS: usize = tour::COUNTERS;
 
 /// The longest key, in bytes.
 pub const MAX_KEY: usize = keys::MAX_KEY;
 
 /// Settings fixed when a database is created.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Names of the counters every thing has. Islands report their totals.
     pub counters: Vec<String>,
@@ -64,16 +67,6 @@ pub struct Options {
     /// connect nothing, until it falls to half as many. This stops a public
     /// Wi-Fi address from joining strangers. `None` means no limit.
     pub hub_limit: Option<u32>,
-    /// How many spare links a removal looks at before its full search. Does not
-    /// affect answers and can change between runs.
-    #[doc(hidden)]
-    pub glance: usize,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options { counters: Vec::new(), hub_limit: None, glance: 512 }
-    }
 }
 
 /// Why a call was refused. A refused call changes nothing.
@@ -174,11 +167,19 @@ impl<'a> Condition<'a> {
     }
 }
 
+/// A time as the engine counts it.
+fn moment(now: Duration) -> u64 {
+    u64::try_from(now.as_millis()).unwrap_or(LAST).min(LAST)
+}
+
 /// The size and the totals of an island.
 #[derive(Clone, Copy, Default)]
-struct Measure(i64, graph::Counts);
+struct Measure(i64, tour::Counts);
 
 impl Measure {
+    /// That of a thing that is about to be added.
+    const ALONE: Self = Measure(1, [0; MAX_COUNTERS]);
+
     /// Those of two islands joined. Lean: guard_is_exact.
     fn plus(self, other: Self) -> Self {
         // No total can overflow, see `Engine::can_add`.
@@ -194,7 +195,7 @@ pub struct Island<'a> {
     /// How many things are on it.
     pub size: usize,
     names: &'a [String],
-    totals: graph::Counts,
+    totals: tour::Counts,
 }
 
 impl Island<'_> {
@@ -262,7 +263,7 @@ impl Archipelago {
             return Err(Error::Options("a hub limit must be at least 1".into()));
         }
         Ok(Archipelago {
-            engine: Engine::new(options.hub_limit, options.glance),
+            engine: Engine::new(options.hub_limit),
             keys: Keys::new(),
             counters: options.counters,
             hub_limit: options.hub_limit,
@@ -307,7 +308,7 @@ impl Archipelago {
                     snapshot.counters, snapshot.hub_limit
                 )));
             }
-            db = Self::from_snapshot(snapshot, options.unwrap_or_default().glance);
+            db = Self::from_snapshot(snapshot);
             db.discarded = found.discarded;
             db.replay(&found.log);
         }
@@ -315,9 +316,9 @@ impl Archipelago {
         Ok(db)
     }
 
-    fn from_snapshot(s: Snapshot, glance: usize) -> Self {
+    fn from_snapshot(s: Snapshot) -> Self {
         Archipelago {
-            engine: Engine::from_image(&s.image, s.keys.len(), s.hub_limit, glance),
+            engine: Engine::from_image(&s.image, s.keys.len(), s.hub_limit),
             keys: s.keys,
             counters: s.counters,
             hub_limit: s.hub_limit,
@@ -433,7 +434,7 @@ impl Archipelago {
     pub(crate) fn read_copy(path: &Path) -> Result<(Self, u64), Error> {
         let snapshot = Snapshot::read(path)?;
         let position = snapshot.past.position;
-        Ok((Self::from_snapshot(snapshot, Options::default().glance), position))
+        Ok((Self::from_snapshot(snapshot), position))
     }
 
     /// Replaces everything with a copy that has been read. With `keep`, the old
@@ -641,12 +642,12 @@ impl Archipelago {
     }
 
     fn deadline(&self, lifetime: Duration) -> Result<u64, Error> {
-        match u64::try_from(lifetime.as_millis()).unwrap_or(FOREVER) {
-            0 => Err(Error::ZeroLifetime),
-            ms => {
-                Ok(Some(self.time().saturating_add(ms)).filter(|&t| t <= LAST).unwrap_or(FOREVER))
-            }
+        let ms = u64::try_from(lifetime.as_millis()).unwrap_or(FOREVER);
+        if ms == 0 {
+            return Err(Error::ZeroLifetime);
         }
+        let end = self.time().saturating_add(ms);
+        Ok(if end > LAST { FOREVER } else { end })
     }
 
     /// Links `a` and `b` until [`unlink`](Self::unlink), adding either if new.
@@ -696,8 +697,7 @@ impl Archipelago {
         let good = if linked {
             self.check(a, conditions)? && self.check(b, conditions)?
         } else {
-            let island =
-                |end: Option<u32>| end.map_or(Measure(1, [0; MAX_COUNTERS]), |v| self.measure(v));
+            let island = |end: Option<u32>| end.map_or(Measure::ALONE, |v| self.measure(v));
             let [u, v] = ends;
             let same = matches!(ends, [Some(u), Some(v)] if self.same_island(u, v));
             let whole = if same { island(u) } else { island(u).plus(island(v)) };
@@ -773,7 +773,7 @@ impl Archipelago {
     /// Moves time forward to `now`, counted from the database's creation, and
     /// drops the links that have expired. Moving backward does nothing.
     pub fn advance(&mut self, now: Duration) -> Vec<Change> {
-        let now = u64::try_from(now.as_millis()).unwrap_or(LAST).min(LAST);
+        let now = moment(now);
         if now <= self.engine.clock() {
             return Vec::new();
         }
@@ -784,7 +784,7 @@ impl Archipelago {
     /// most `limit` links. Returns whether there is more to do. Until then, the
     /// links that are left can still be renewed.
     pub(crate) fn expire_some(&mut self, now: Duration, limit: usize) -> (Vec<Change>, bool) {
-        let ms = u64::try_from(now.as_millis()).unwrap_or(LAST).min(LAST);
+        let ms = moment(now);
         self.ahead = ms.max(self.ahead);
         let Some(due) = self.engine.overdue(ms, limit.min(log::MAX_DROP)) else {
             return (self.advance(now), false);
@@ -836,8 +836,7 @@ impl Archipelago {
         conditions: &[Condition],
     ) -> Result<bool, Error> {
         let c = self.counter(counter)?;
-        let mut island =
-            self.keys.get(key).map_or(Measure(1, [0; MAX_COUNTERS]), |v| self.measure(v));
+        let mut island = self.keys.get(key).map_or(Measure::ALONE, |v| self.measure(v));
         // Too large for 64 bits is an error, as it is without conditions.
         island.1[c] = island.1[c].checked_add(delta).ok_or(Error::TooLarge)?;
         if !self.satisfies(island, conditions)? {
@@ -1042,7 +1041,7 @@ impl Archipelago {
     /// Makes the snapshot for a job out of files alone. The database can be in
     /// use meanwhile. Lean: catch_up.
     pub(crate) fn make_snapshot(job: &log::Job) -> Result<(), Error> {
-        let mut db = Self::from_snapshot(job.snapshot()?, Options::default().glance);
+        let mut db = Self::from_snapshot(job.snapshot()?);
         for log in job.logs() {
             db.replay(&log?);
         }

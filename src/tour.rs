@@ -21,9 +21,6 @@ pub(crate) const MAX_ID: u32 = 1 << 30;
 pub(crate) const SPARE: u8 = 1;
 /// A marked arc belongs to an edge of exactly this forest's level.
 pub(crate) const TREE_HERE: u8 = 2;
-/// Some vertex below may have a value that is not zero.
-const VALUED: u8 = 4;
-
 /// Index of a block. Zero means "none".
 pub(crate) type Block = u32;
 const NIL: Block = 0;
@@ -41,24 +38,76 @@ pub(crate) fn arc(edge: u32, back: bool) -> Entry {
 
 /// What a tree adds up over its vertices.
 pub(crate) trait Total: Copy + Default + PartialEq + std::fmt::Debug {
+    /// Where the vertices' own values are.
+    type Own: Own<Self>;
     fn plus(self, other: Self) -> Self;
     fn minus(self, other: Self) -> Self;
 }
 
+/// The value of every vertex. Zero until it is set.
+pub(crate) trait Own<T>: Default {
+    fn get(&self, v: u32) -> T;
+}
+
 /// Upper levels add up nothing, at no cost.
 impl Total for () {
+    type Own = ();
     fn plus(self, (): ()) {}
     fn minus(self, (): ()) {}
 }
+impl Own<()> for () {
+    fn get(&self, _: u32) {}
+}
 
-impl Total for [i64; 4] {
+/// How many counters every vertex has.
+pub(crate) const COUNTERS: usize = 4;
+pub(crate) type Counts = [i64; COUNTERS];
+
+/// What the bottom level adds up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sums {
+    pub counts: Counts,
+    /// The words of all spares at the vertices, combined with exclusive or. A spare
+    /// with both ends below cancels out, so this is about those that leave.
+    /// Lean: inner_links_cancel.
+    pub leaving: u64,
+}
+
+impl Total for Sums {
+    type Own = Values;
     // The engine keeps the sum of all magnitudes within i64.
     fn plus(self, o: Self) -> Self {
-        [self[0] + o[0], self[1] + o[1], self[2] + o[2], self[3] + o[3]]
+        let counts = std::array::from_fn(|i| self.counts[i] + o.counts[i]);
+        Sums { counts, leaving: self.leaving ^ o.leaving }
     }
     fn minus(self, o: Self) -> Self {
-        [self[0] - o[0], self[1] - o[1], self[2] - o[2], self[3] - o[3]]
+        let counts = std::array::from_fn(|i| self.counts[i] - o.counts[i]);
+        Sums { counts, leaving: self.leaving ^ o.leaving }
     }
+}
+
+/// Counts and links each have a list of their own, since many graphs have no counts.
+#[derive(Default)]
+pub(crate) struct Values {
+    pub counts: Vec<Counts>,
+    pub leaving: Vec<u64>,
+}
+impl Own<Sums> for Values {
+    fn get(&self, v: u32) -> Sums {
+        let v = v as usize;
+        Sums {
+            counts: self.counts.get(v).copied().unwrap_or_default(),
+            leaving: self.leaving.get(v).copied().unwrap_or_default(),
+        }
+    }
+}
+
+/// The item at `v` of a list that grows as needed.
+fn at_mut<T: Clone + Default>(list: &mut Vec<T>, v: u32) -> &mut T {
+    if list.len() <= v as usize {
+        list.resize(v as usize + 1, T::default());
+    }
+    &mut list[v as usize]
 }
 
 /// Hashes the engine's own ids, which callers do not choose.
@@ -160,14 +209,13 @@ struct Pool {
     free: Vec<u32>,
 }
 
-pub(crate) struct Tours<T, P> {
+pub(crate) struct Tours<T: Total, P> {
     nodes: Vec<Node<T>>,
     free: Vec<Block>,
     pools: [Pool; CLASSES],
     /// The leaf that holds each entry.
     place: P,
-    /// Each vertex's own value. Empty until one is set.
-    values: Vec<T>,
+    values: T::Own,
 }
 
 type Buffer = ([u32; 2 * LEAF_MAX], usize);
@@ -179,7 +227,7 @@ impl<T: Total, P: Table> Tours<T, P> {
             free: Vec::new(),
             pools: Default::default(),
             place: P::default(),
-            values: Vec::new(),
+            values: T::Own::default(),
         }
     }
 
@@ -259,7 +307,7 @@ impl<T: Total, P: Table> Tours<T, P> {
     }
 
     /// Vertices and totals of some slots of a block at this height.
-    fn measure(&self, height: u8, any: u8, slots: &[u32]) -> (u32, T) {
+    fn measure(&self, height: u8, slots: &[u32]) -> (u32, T) {
         let mut size = 0;
         let mut total = T::default();
         if height > 0 {
@@ -269,17 +317,15 @@ impl<T: Total, P: Table> Tours<T, P> {
                 total = total.plus(n.total);
             }
         } else {
-            size = slots.iter().filter(|&s| s & ARC == 0).count() as u32;
-            if any & VALUED != 0 {
-                for &s in slots.iter().filter(|&s| s & ARC == 0) {
-                    total = total.plus(self.value(s & !MARK));
-                }
+            for &s in slots.iter().filter(|&s| s & ARC == 0) {
+                size += 1;
+                total = total.plus(self.values.get(s & !MARK));
             }
         }
         (size, total)
     }
 
-    /// Recomputes which marks occur. VALUED only ever errs toward set.
+    /// Recomputes which marks occur.
     fn remark(&mut self, b: Block) {
         let n = &self.nodes[b as usize];
         let any = if n.height == 0 {
@@ -289,12 +335,11 @@ impl<T: Total, P: Table> Tours<T, P> {
         } else {
             (self.slots(b).iter().fold(0, |any, s| any | s) >> 30) as u8
         };
-        let n = &mut self.nodes[b as usize];
-        n.any = any | n.any & VALUED;
+        self.nodes[b as usize].any = any;
     }
 
     fn slot_for(&self, b: Block) -> u32 {
-        b | (self.nodes[b as usize].any as u32 & 3) << 30
+        b | (self.nodes[b as usize].any as u32) << 30
     }
 
     fn index_in(&self, parent: Block, b: Block) -> usize {
@@ -316,13 +361,11 @@ impl<T: Total, P: Table> Tours<T, P> {
             }
             let i = self.index_in(p, b);
             let slot = self.slot_for(b);
-            let valued = self.nodes[b as usize].any & VALUED;
             if self.slots(p)[i] != slot {
                 self.slots_mut(p)[i] = slot;
                 self.remark(p);
             }
             let n = &mut self.nodes[p as usize];
-            n.any |= valued;
             n.size = n.size + more.0 - less.0;
             n.total = n.total.plus(more.1).minus(less.1);
             b = p;
@@ -368,28 +411,6 @@ impl<T: Total, P: Table> Tours<T, P> {
 
     pub fn set_tag(&mut self, root: Block, tag: u64) {
         self.nodes[root as usize].tag = tag;
-    }
-
-    pub fn value(&self, v: u32) -> T {
-        self.values.get(v as usize).copied().unwrap_or_default()
-    }
-
-    pub fn set_value(&mut self, v: u32, value: T) {
-        if self.values.len() <= v as usize {
-            self.values.resize(v as usize + 1, T::default());
-        }
-        let old = std::mem::replace(&mut self.values[v as usize], value);
-        let leaf = self.place.get(v);
-        let n = &mut self.nodes[leaf as usize];
-        n.total = n.total.plus(value).minus(old);
-        n.any |= VALUED;
-        self.propagate(leaf, (0, value), (0, old));
-    }
-
-    /// Sets every vertex's value, before there are any trees.
-    pub fn preset_values(&mut self, values: Vec<T>) {
-        debug_assert_eq!(self.nodes.len(), 1);
-        self.values = values;
     }
 
     fn is_marked(slot: u32, mark: u8) -> bool {
@@ -504,12 +525,12 @@ impl<T: Total, P: Table> Tours<T, P> {
         self.make_room_above(b);
         let (buffer, len) = self.load(b);
         let cut = len / 2;
-        let Node { height, any, .. } = self.nodes[b as usize];
+        let height = self.nodes[b as usize].height;
         let new = self.new_block(height, &buffer[cut..len]);
         self.adopt(new, &buffer[cut..len]);
-        let (size, total) = self.measure(height, any, &buffer[cut..len]);
+        let (size, total) = self.measure(height, &buffer[cut..len]);
         let n = &mut self.nodes[new as usize];
-        (n.size, n.total, n.any) = (size, total, any & VALUED);
+        (n.size, n.total) = (size, total);
         self.remark(new);
         self.store(b, &buffer[..cut]);
         let n = &mut self.nodes[b as usize];
@@ -554,7 +575,6 @@ impl<T: Total, P: Table> Tours<T, P> {
         buffer[at] = self.slot_for(new);
         self.store(p, &buffer[..len + 1]);
         self.nodes[new as usize].parent = p;
-        self.nodes[p as usize].any |= self.nodes[new as usize].any & VALUED;
         self.remark(p);
     }
 
@@ -583,16 +603,14 @@ impl<T: Total, P: Table> Tours<T, P> {
         let cut = (la + lb) / 2;
         let (to, moved) = if cut < la { (b, &both[cut..la]) } else { (a, &both[la..cut]) };
         self.adopt(to, moved);
-        let (size, total) = self.measure(height, na.any | nb.any, moved);
+        let (size, total) = self.measure(height, moved);
         let (from, to) = if to == a { (b, a) } else { (a, b) };
         self.store(a, &both[..cut]);
         self.store(b, &both[cut..la + lb]);
         let n = &mut self.nodes[from as usize];
         (n.size, n.total) = (n.size - size, n.total.minus(total));
-        let valued = n.any & VALUED;
         let n = &mut self.nodes[to as usize];
         (n.size, n.total) = (n.size + size, n.total.plus(total));
-        n.any |= valued;
         self.remark(a);
         self.remark(b);
         None
@@ -631,8 +649,6 @@ impl<T: Total, P: Table> Tours<T, P> {
                 }
             }
             self.store(parent, &buffer[..n]);
-            let valued = self.nodes[if gone == Some(x) { y } else { x } as usize].any & VALUED;
-            self.nodes[parent as usize].any |= valued;
             self.remark(parent);
             b = parent;
         }
@@ -658,7 +674,7 @@ impl<T: Total, P: Table> Tours<T, P> {
             let slots = self.slots(near);
             near = if low_is_last { slots[slots.len() - 1] } else { slots[0] } & (MAX_ID - 1);
         }
-        let Node { size, total, len, height, any, .. } = self.nodes[low as usize];
+        let Node { size, total, len, height, .. } = self.nodes[low as usize];
         let max = if height == 0 { LEAF_MAX } else { INNER_MAX };
         if self.nodes[near as usize].len as usize + len as usize <= max {
             // Pour `low` into `near`, whichever is fuller stays; the parent of
@@ -670,7 +686,6 @@ impl<T: Total, P: Table> Tours<T, P> {
             let kept = x ^ y ^ gone;
             self.nodes[kept as usize].parent = parent;
             self.slots_mut(parent)[i] = self.slot_for(kept);
-            self.nodes[parent as usize].any |= any & VALUED;
             self.remark(parent);
             return self.propagate(kept, (size, total), (0, T::default()));
         }
@@ -684,7 +699,6 @@ impl<T: Total, P: Table> Tours<T, P> {
         let parent = self.nodes[low as usize].parent;
         let n = &mut self.nodes[parent as usize];
         (n.size, n.total) = (n.size + size, n.total.plus(total));
-        n.any |= any & VALUED;
         self.propagate(parent, (size, total), (0, T::default()))
     }
 
@@ -695,7 +709,7 @@ impl<T: Total, P: Table> Tours<T, P> {
         loop {
             // `b` keeps the slots before `lo`; those from `hi` on move out.
             let (buffer, len) = self.load(b);
-            let Node { parent, height, any, size, total, .. } = self.nodes[b as usize];
+            let Node { parent, height, size, total, .. } = self.nodes[b as usize];
             let index = if parent == NIL { 0 } else { self.index_in(parent, b) };
             let (mut l, mut r) = (NIL, NIL);
             let mut moved = (0, T::default());
@@ -706,9 +720,9 @@ impl<T: Total, P: Table> Tours<T, P> {
             } else if hi < len {
                 r = self.new_block(height, &buffer[hi..len]);
                 self.adopt(r, &buffer[hi..len]);
-                moved = self.measure(height, any, &buffer[hi..len]);
+                moved = self.measure(height, &buffer[hi..len]);
                 let n = &mut self.nodes[r as usize];
-                (n.size, n.total, n.any) = (moved.0, moved.1, any & VALUED);
+                (n.size, n.total) = moved;
                 self.remark(r);
                 r = self.unwrap_single(r);
             }
@@ -716,7 +730,7 @@ impl<T: Total, P: Table> Tours<T, P> {
                 let (size, total) = if lo == hi {
                     (size - moved.0, total.minus(moved.1))
                 } else {
-                    self.measure(height, any, &buffer[..lo])
+                    self.measure(height, &buffer[..lo])
                 };
                 self.store(b, &buffer[..lo]);
                 let n = &mut self.nodes[b as usize];
@@ -748,17 +762,16 @@ impl<T: Total, P: Table> Tours<T, P> {
     }
 
     /// Inserts entries before position `i` of `leaf`, which must have room.
-    fn insert(&mut self, leaf: Block, i: usize, new: &[u32], sum: (u32, T, u8)) -> Block {
+    fn insert(&mut self, leaf: Block, i: usize, new: &[u32], more: (u32, T)) -> Block {
         let (mut buffer, len) = self.load(leaf);
         buffer.copy_within(i..len, i + new.len());
         buffer[i..i + new.len()].copy_from_slice(new);
         self.store(leaf, &buffer[..len + new.len()]);
         self.adopt(leaf, new);
         let n = &mut self.nodes[leaf as usize];
-        (n.size, n.total) = (n.size + sum.0, n.total.plus(sum.1));
-        n.any |= sum.2;
+        (n.size, n.total) = (n.size + more.0, n.total.plus(more.1));
         self.remark(leaf);
-        self.propagate(leaf, (sum.0, sum.1), (0, T::default()))
+        self.propagate(leaf, more, (0, T::default()))
     }
 
     // ------------------------------------------------------------- trees
@@ -767,10 +780,9 @@ impl<T: Total, P: Table> Tours<T, P> {
     pub fn add_vertex(&mut self, v: u32) {
         let b = self.new_block(0, &[v]);
         self.adopt(b, &[v]);
-        let total = self.value(v);
+        let total = self.values.get(v);
         let n = &mut self.nodes[b as usize];
         (n.size, n.total) = (1, total);
-        n.any = if total == T::default() { 0 } else { VALUED };
     }
 
     /// Forgets `v`, which must be a tree of its own.
@@ -792,7 +804,7 @@ impl<T: Total, P: Table> Tours<T, P> {
         let out = arc(edge, false) | if here { MARK } else { 0 };
         let back = arc(edge, true);
 
-        let Node { height, len, size, total, any, .. } = self.nodes[small as usize];
+        let Node { height, len, size, total, .. } = self.nodes[small as usize];
         if height == 0 && len as usize + 2 <= LEAF_MAX / 2 {
             let mut new = [0; LEAF_MAX / 2];
             let n = len as usize + 2;
@@ -809,7 +821,7 @@ impl<T: Total, P: Table> Tours<T, P> {
                 leaf = self.place.get(u);
             }
             let i = self.index_of(leaf, u) + 1;
-            return self.insert(leaf, i, &new[..n], (size, total, any & VALUED));
+            return self.insert(leaf, i, &new[..n], (size, total));
         }
 
         let leaf = self.place.get(v);
@@ -837,12 +849,11 @@ impl<T: Total, P: Table> Tours<T, P> {
             let (i, j) = (self.index_of(la, a), self.index_of(la, b));
             let (i, j) = (i.min(j), i.max(j));
             let (mut buffer, len) = self.load(la);
-            let any = self.nodes[la as usize].any & VALUED;
             let new = self.new_block(0, &buffer[i + 1..j]);
             self.adopt(new, &buffer[i + 1..j]);
-            let (size, total) = self.measure(0, any, &buffer[i + 1..j]);
+            let (size, total) = self.measure(0, &buffer[i + 1..j]);
             let n = &mut self.nodes[new as usize];
-            (n.size, n.total, n.any) = (size, total, any);
+            (n.size, n.total) = (size, total);
             self.remark(new);
             buffer.copy_within(j + 1..len, i);
             self.store(la, &buffer[..len - (j + 1 - i)]);
@@ -991,15 +1002,14 @@ impl<T: Total, P: Table> Tours<T, P> {
         // minimum and leaves room to grow.
         let blocks = slots.len().div_ceil(max * 3 / 4);
         let cut = |i: usize| i * slots.len() / blocks;
-        let any = if self.values.is_empty() { 0 } else { VALUED };
         (0..blocks)
             .map(|i| {
                 let slots = &slots[cut(i)..cut(i + 1)];
                 let b = self.new_block(height, slots);
                 self.adopt(b, slots);
-                let (size, total) = self.measure(height, any, slots);
+                let (size, total) = self.measure(height, slots);
                 let n = &mut self.nodes[b as usize];
-                (n.size, n.total, n.any) = (size, total, any);
+                (n.size, n.total) = (size, total);
                 self.remark(b);
                 b
             })
@@ -1043,15 +1053,53 @@ impl<T: Total, P: Table> Tours<T, P> {
                 assert_eq!(self.place.get(s & !MARK), b, "entry thinks it is elsewhere");
                 walk.push(s);
                 if s & ARC == 0 {
-                    let value = self.value(s & !MARK);
-                    sum = (sum.0 + 1, sum.1.plus(value));
-                    any |= if value == T::default() { 0 } else { VALUED };
+                    sum = (sum.0 + 1, sum.1.plus(self.values.get(s & !MARK)));
                 }
                 any |= ((s & MARK != 0) as u8) << (s & ARC != 0) as u8;
             }
         }
         assert_eq!((n.size, n.total), sum, "stale summary");
-        assert_eq!(n.any & 3, any & 3, "stale marks");
-        assert!(n.any & VALUED != 0 || any & VALUED == 0, "a value was forgotten");
+        assert_eq!(n.any, any, "stale marks");
+    }
+}
+
+impl<P: Table> Tours<Sums, P> {
+    /// The vertices' own values. Set them directly only before there are any trees.
+    pub fn values(&mut self) -> &mut Values {
+        &mut self.values
+    }
+
+    pub fn counts(&self, v: u32) -> Counts {
+        self.values.get(v).counts
+    }
+
+    /// The words of the spares at `v`, combined.
+    pub fn leaving(&self, v: u32) -> u64 {
+        self.values.get(v).leaving
+    }
+
+    pub fn set_counts(&mut self, v: u32, counts: Counts) {
+        let old = std::mem::replace(at_mut(&mut self.values.counts, v), counts);
+        let mut b = self.place.get(v);
+        while b != NIL {
+            let n = &mut self.nodes[b as usize];
+            (0..counts.len()).for_each(|i| n.total.counts[i] += counts[i] - old[i]);
+            b = n.parent;
+        }
+    }
+
+    /// Notes that a spare with this word came or went between `ends`. In blocks that
+    /// hold both ends, it cancels out. Lean: inner_links_cancel.
+    pub fn toggle(&mut self, ends: [u32; 2], word: u64) {
+        ends.into_iter().for_each(|v| *at_mut(&mut self.values.leaving, v) ^= word);
+        // Within a tree, both walks reach their first common block at the same time.
+        let [mut a, mut b] = ends.map(|v| self.place.get(v));
+        while a != b {
+            for b in [&mut a, &mut b].into_iter().filter(|b| **b != NIL) {
+                let n = &mut self.nodes[*b as usize];
+                n.total.leaving ^= word;
+                *b = n.parent;
+            }
+        }
     }
 }

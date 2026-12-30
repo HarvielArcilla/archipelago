@@ -32,7 +32,7 @@ pub struct InProcess {
 
 impl InProcess {
     pub fn with_handles() -> Self {
-        let new = Self::new("Archipelago, by handle", 512);
+        let new = Self::new("Archipelago, by handle");
         InProcess { handles: Some(Vec::new()), ..new }
     }
     fn learn(&mut self, v: u32) {
@@ -40,8 +40,8 @@ impl InProcess {
             handles[v as usize] = self.db.handle(&self.keys[v as usize]);
         }
     }
-    pub fn new(name: &str, glance: usize) -> Self {
-        let options = Options { counters: vec!["marked".into()], hub_limit: None, glance };
+    pub fn new(name: &str) -> Self {
+        let options = Options { counters: vec!["marked".into()], hub_limit: None };
         let db = Archipelago::in_memory(options).unwrap();
         InProcess { db, now: 0, name: name.into(), keys: Vec::new(), handles: None }
     }

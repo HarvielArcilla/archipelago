@@ -1,19 +1,9 @@
 //! Finds links by their ends.
 
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    hash: u32,
-    /// One higher than the link, so that zero is an empty slot.
-    link: u32,
-}
+use crate::table::Table;
 
-/// An open hash table that leaves the ends to the links themselves. Slots are in
-/// the order of the hashes, apart from what gets in the way, so the table can
-/// grow by any factor without looking at a link.
-pub(crate) struct Index {
-    slots: Vec<Slot>,
-    len: usize,
-}
+/// Leaves the ends to the links themselves. `ends_of` tells the ends of a link.
+pub(crate) struct Index(Table);
 
 /// The ends are numbers that the database chose, so clients cannot aim for
 /// collisions.
@@ -26,97 +16,29 @@ fn hash([u, v]: [u32; 2]) -> u32 {
 
 impl Index {
     pub fn new() -> Self {
-        Index { slots: vec![Slot::default(); 16], len: 0 }
+        Index(Table::new())
     }
 
     pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Where a link would be if nothing were in the way.
-    fn home(&self, hash: u32) -> usize {
-        ((hash as u64 * self.slots.len() as u64) >> 32) as usize
-    }
-
-    fn after(&self, i: usize) -> usize {
-        if i + 1 == self.slots.len() {
-            0
-        } else {
-            i + 1
-        }
-    }
-
-    /// The slot of a link, or the empty one where it belongs. `ends_of` tells
-    /// the ends of a link.
-    fn find(&self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> usize {
-        let hash = hash(ends);
-        let mut i = self.home(hash);
-        loop {
-            let s = self.slots[i];
-            if s.link == 0 || s.hash == hash && ends_of(s.link - 1) == ends {
-                return i;
-            }
-            i = self.after(i);
-        }
+        self.0.len()
     }
 
     pub fn get(&self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> Option<u32> {
-        self.slots[self.find(ends, ends_of)].link.checked_sub(1)
-    }
-
-    fn put(&mut self, slot: Slot) {
-        let mut i = self.home(slot.hash);
-        while self.slots[i].link != 0 {
-            i = self.after(i);
-        }
-        self.slots[i] = slot;
+        self.0.get(hash(ends), |link| ends_of(link) == ends)
     }
 
     /// Adds a link that is not there yet.
     pub fn insert(&mut self, ends: [u32; 2], link: u32) {
-        // Three quarters full at most, and half after growing.
-        if (self.len + 1) * 4 > self.slots.len() * 3 {
-            self.resize(self.slots.len() * 3 / 2);
-        }
-        self.put(Slot { hash: hash(ends), link: link + 1 });
-        self.len += 1;
+        self.0.insert(hash(ends), link);
+    }
+
+    pub fn remove(&mut self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> Option<u32> {
+        self.0.remove(hash(ends), |link| ends_of(link) == ends)
     }
 
     /// Makes room for `n` links at once.
     pub fn reserve(&mut self, n: usize) {
-        let size = (self.len + n) * 3 / 2 + 1;
-        if size > self.slots.len() {
-            self.resize(size);
-        }
-    }
-
-    fn resize(&mut self, size: usize) {
-        let old = std::mem::replace(&mut self.slots, vec![Slot::default(); size]);
-        old.into_iter().filter(|s| s.link != 0).for_each(|s| self.put(s));
-    }
-
-    pub fn remove(&mut self, ends: [u32; 2], ends_of: impl Fn(u32) -> [u32; 2]) -> Option<u32> {
-        let mut hole = self.find(ends, ends_of);
-        let link = self.slots[hole].link.checked_sub(1)?;
-        self.len -= 1;
-        // Pull later slots back over the hole unless that would put them before
-        // their home, so that no search ever stops early.
-        let n = self.slots.len();
-        let mut i = hole;
-        loop {
-            i = self.after(i);
-            let slot = self.slots[i];
-            if slot.link == 0 {
-                break;
-            }
-            let back = |from: usize| if from <= i { i - from } else { i + n - from };
-            if back(self.home(slot.hash)) >= back(hole) {
-                self.slots[hole] = slot;
-                hole = i;
-            }
-        }
-        self.slots[hole] = Slot::default();
-        Some(link)
+        self.0.reserve(n);
     }
 }
 
